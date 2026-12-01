@@ -19,7 +19,7 @@ use crate::client::launcher;
 use mine_core::launch::{self, Choice};
 use mine_core::profiles::ProfileInfo;
 use mine_core::screen::Screen;
-use mine_core::session::{SessionInfo, SessionState};
+use mine_core::session::{SessionInfo, SessionState, View};
 use mine_core::view::{self, Group, NEW_USAGE, PROJECT_COLORS, RailItem};
 
 /// A logged-in profile as the daemon sends it. The chip is the label's first letter, uppercased.
@@ -649,11 +649,11 @@ fn draw_status(f: &mut Frame, area: Rect, m: &Model) {
             Span::styled("y close · any other key cancels", MUTED)
         }
         None => {
-            match m
+            let attached = m
                 .attached
                 .as_ref()
-                .and_then(|id| m.sessions.iter().find(|s| s.meta.id == *id))
-            {
+                .and_then(|id| m.sessions.iter().find(|s| s.meta.id == *id));
+            match attached {
                 Some(s) => {
                     let path = format!("{}/{}", s.meta.project.display(), s.meta.name);
                     left.push(Span::raw(path));
@@ -680,6 +680,8 @@ fn draw_status(f: &mut Frame, area: Rect, m: &Model) {
                     approvals::KEYS.to_string()
                 } else if m.launcher {
                     launcher::keys(&m.profiles)
+                } else if attached.is_some_and(|s| s.meta.view == View::Chat) {
+                    format!("Enter send · Esc stop · {KEYS}")
                 } else {
                     KEYS.to_string()
                 };
@@ -1075,6 +1077,18 @@ mod tests {
         assert!(row_text(&render(&m, 140, 20), 19).contains("shell de"));
         m.prompt = Some(Prompt::ConfirmKill("k-billing".into()));
         assert!(row_text(&render(&m, 140, 20), 19).contains("billing"));
+    }
+
+    #[test]
+    fn chat_session_status_line_hints_its_keys() {
+        let mut m = kyoto();
+        m.sessions[0].meta.view = View::Chat;
+        m.attached = Some("k-billing".into());
+        let status = row_text(&render(&m, 200, 20), 19);
+        assert!(
+            status.ends_with(&format!("Enter send · Esc stop · {KEYS}")),
+            "{status}"
+        );
     }
 
     #[test]

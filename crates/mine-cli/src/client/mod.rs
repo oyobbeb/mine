@@ -4,6 +4,7 @@
 //! `select!`. Only cancellation-safe channel receives and timers go in the `select!`.
 
 mod approvals;
+pub mod chat;
 pub mod copymode;
 pub mod input;
 pub mod launcher;
@@ -29,8 +30,10 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::mpsc::UnboundedSender;
 
 use approvals::{Key, Panel};
+use chat::Chat;
 use copymode::{CopyMode, CopyOut};
 use input::{Action, Cmd, InputParser};
+use mine_core::chat::Transcript;
 use mine_core::conn::Conn;
 use mine_core::hooks::now_ms;
 use mine_core::keys::KeyModes;
@@ -41,7 +44,7 @@ use mine_core::screen::Screen;
 use mine_core::select::{
     MouseEv, MouseKind, encode_sgr, selected_text, session_takes, wants_mouse,
 };
-use mine_core::session::{NewSession, SessionInfo};
+use mine_core::session::{NewSession, SessionInfo, View};
 use mine_core::view;
 use select::Select;
 use ui::{Hit, LinkRun, Model, Prompt};
@@ -188,6 +191,8 @@ struct App {
     m: Model,
     /// The attached session's screen. Built from the snapshot the daemon sent and fed the output. Query answers are the daemon's job, so they're discarded.
     screen: Option<Screen>,
+    /// The attached chat session's conversation, from its `Transcript`. It takes the keys and the pane in place of `screen`.
+    chat: Option<Chat>,
     tx: UnboundedSender<ToDaemon>,
     parser: InputParser,
     /// The outer terminal size.
@@ -239,6 +244,7 @@ impl App {
                 profiles: Vec::new(),
             },
             screen: None,
+            chat: None,
             tx,
             parser: InputParser::new(),
             area: Rect::from((Position::ORIGIN, size)),
@@ -319,6 +325,7 @@ impl App {
             FromDaemon::Snapshot { id, data } if attached(&id) => {
                 // The new screen replaces the frozen lines. The output that was kept is already in the snapshot.
                 self.copy = None;
+                self.chat = None;
                 self.m.status = None;
                 let (cols, rows) = self.term_size();
                 let mut screen = Screen::new(cols, rows);
@@ -347,6 +354,27 @@ impl App {
                     self.dirty = true;
                 }
             }
+            // A chat session's conversation takes the place of the screen. Attaching again keeps what was typed.
+            FromDaemon::Transcript { id, items } if attached(&id) => {
+                self.screen = None;
+                match &mut self.chat {
+                    Some(chat) => chat.transcript = Transcript::from_items(items),
+                    None => self.chat = Some(Chat::new(items)),
+                }
+                self.dirty = true;
+            }
+            FromDaemon::Item { id, item } if attached(&id) => {
+                if let Some(chat) = &mut self.chat {
+                    chat.transcript.apply(item);
+                    self.dirty = true;
+                }
+            }
+            FromDaemon::ItemDelta { id, item_id, text } if attached(&id) => {
+                if let Some(chat) = &mut self.chat {
+                    chat.transcript.delta(&item_id, &text);
+                    self.dirty = true;
+                }
+            }
             FromDaemon::Error { message } => {
                 self.pending = None;
                 self.say(&message);
@@ -356,8 +384,8 @@ impl App {
                 self.m.profiles = profiles;
                 self.dirty = true;
             }
-            // The version was checked at connect time, and the other sessions' screens are no longer viewed. The connection already
-            // skips unknown messages, `AskReply` only goes to a hook's own connection, and this client doesn't show chat sessions yet.
+            // The version was checked at connect time, and the other sessions' screens and conversations are no longer viewed. The
+            // connection already skips unknown messages, and `AskReply` only goes to a hook's own connection.
             FromDaemon::Hello { .. }
             | FromDaemon::Snapshot { .. }
             | FromDaemon::Output { .. }
@@ -418,6 +446,13 @@ impl App {
         });
         if self.m.attached.as_ref() != Some(&id) {
             self.screen = None;
+            // A chat session takes keys as a conversation from the start; its `Transcript` fills it in.
+            let chat = self
+                .m
+                .sessions
+                .iter()
+                .any(|s| s.meta.id == id && s.meta.view == View::Chat);
+            self.chat = chat.then(|| Chat::new(Vec::new()));
         }
         self.exit_copy();
         self.m.attached = Some(id);
@@ -433,6 +468,7 @@ impl App {
         self.m.attached = None;
         self.m.launcher = true;
         self.screen = None;
+        self.chat = None;
         self.exit_copy();
         self.select.clear();
         self.held = false;
@@ -477,6 +513,7 @@ impl App {
             Action::Pass(bytes) if self.m.prompt.is_some() => self.prompt_keys(&bytes),
             Action::Pass(bytes) if self.copy.is_some() => self.copy_keys(&bytes),
             Action::Pass(bytes) if self.m.launcher => self.launcher_keys(&bytes),
+            Action::Pass(bytes) if self.chat.is_some() => self.chat_keys(&bytes),
             Action::Pass(data) => {
                 let data = self.after_esc_exit(data);
                 if !data.is_empty() {
@@ -487,6 +524,12 @@ impl App {
             // In copy mode, the launcher and the approvals panel, input doesn't go to the session.
             Action::Paste(_)
                 if self.copy.is_some() || self.m.launcher || self.m.approvals.is_some() => {}
+            Action::Paste(text) if self.chat.is_some() => {
+                if let Some(chat) = &mut self.chat {
+                    chat.paste(&text);
+                }
+                self.dirty = true;
+            }
             Action::Paste(text) => {
                 let bracketed = self
                     .screen
@@ -553,6 +596,17 @@ impl App {
             }
         }
         self.forward(data);
+    }
+
+    /// Keys typed into a chat session go out as its messages and answers, never as `Input`.
+    fn chat_keys(&mut self, bytes: &[u8]) {
+        let (Some(chat), Some(id)) = (&mut self.chat, &self.m.attached) else {
+            return;
+        };
+        for msg in chat.keys(id, bytes) {
+            let _ = self.tx.send(msg);
+        }
+        self.dirty = true;
     }
 
     fn forward(&self, data: Vec<u8>) {
@@ -688,6 +742,17 @@ impl App {
         }
         let hit = ui::hit(&areas, &self.m, ev.col, ev.row);
         if let Hit::Term(x, y) = hit {
+            // A conversation only scrolls.
+            if let Some(chat) = &mut self.chat {
+                let step = match ev.kind {
+                    MouseKind::WheelUp => WHEEL_LINES,
+                    MouseKind::WheelDown => -WHEEL_LINES,
+                    _ => return,
+                };
+                chat.scroll_by(step, areas.term);
+                self.dirty = true;
+                return;
+            }
             // In copy mode, the terminal pane's mouse is neither passed to the session nor used for selection. Only the wheel moves the cursor.
             if self.copy.is_some() {
                 match ev.kind {
@@ -1056,6 +1121,13 @@ impl App {
         let frame = terminal.draw(|f| {
             ui::draw(f, &self.m, self.screen.as_ref());
             let areas = ui::layout(f.area(), self.m.list_open);
+            let covered = self.m.launcher || self.m.approvals.is_some();
+            if let Some(chat) = self.chat.as_ref().filter(|_| !covered) {
+                let cursor = chat::draw(f.buffer_mut(), areas.term, chat);
+                if self.m.prompt.is_none() {
+                    f.set_cursor_position(cursor);
+                }
+            }
             if let (Some(copy), Some(screen)) = (&self.copy, &self.screen) {
                 // The copy mode cursor and selection are painted with the same inversion. While typing a search query, the cursor stays in the status line.
                 if let Some(sel) = copy.mode.highlight(screen) {
@@ -2760,5 +2832,152 @@ mod tests {
         app.on_input(b"\x01n");
         assert!(app.m.approvals.is_none());
         assert_eq!(app.m.attached.as_deref(), Some("p-t2"));
+    }
+
+    fn chat_item(id: &str, body: mine_core::chat::Body) -> mine_core::chat::Item {
+        mine_core::chat::Item {
+            id: id.into(),
+            parent: None,
+            ms: 0,
+            body,
+        }
+    }
+
+    fn chat_note(id: &str) -> mine_core::chat::Item {
+        let text = id.into();
+        chat_item(id, mine_core::chat::Body::Note { text })
+    }
+
+    fn send(text: &str) -> ToDaemon {
+        let text = text.into();
+        ToDaemon::Send {
+            id: "s1".into(),
+            content: vec![mine_core::chat::Content::Text { text }],
+            priority: None,
+        }
+    }
+
+    #[test]
+    fn chat_transcript_replaces_the_screen_and_takes_the_keys() {
+        use mine_core::chat::Body;
+        let open = |text: &str| Body::Assistant {
+            text: text.into(),
+            done: false,
+        };
+        let (mut app, mut rx) = app(b"screen text");
+        app.on_msg(FromDaemon::Transcript {
+            id: "s1".into(),
+            items: vec![chat_item("a1", open("he"))],
+        });
+        assert!(app.chat.is_some() && app.screen.is_none());
+        app.on_input(b"hi");
+        app.on_input(b"\r");
+        app.on_action(Action::Paste(b"ok".to_vec()));
+        app.on_input(b"\r");
+        assert_eq!(sent(&mut rx), [send("hi"), send("ok")]);
+        // Another session's Item and ItemDelta are dropped; the attached one's change the conversation.
+        app.on_msg(FromDaemon::Item {
+            id: "s2".into(),
+            item: chat_note("x"),
+        });
+        for id in ["s2", "s1"] {
+            app.on_msg(FromDaemon::ItemDelta {
+                id: id.into(),
+                item_id: "a1".into(),
+                text: format!("llo-{id}"),
+            });
+        }
+        app.on_msg(FromDaemon::Item {
+            id: "s1".into(),
+            item: chat_note("n1"),
+        });
+        assert_eq!(
+            app.chat.as_ref().unwrap().transcript.items(),
+            [chat_item("a1", open("hello-s1")), chat_note("n1")]
+        );
+        // The pane shows the conversation and the input row, unless the launcher covers it.
+        app.on_input("한".as_bytes());
+        let out = frame(&mut app);
+        assert!(
+            out.contains("hello-s1") && out.contains("›") && out.contains("한"),
+            "{out:?}"
+        );
+        app.on_input(b"\x01c");
+        assert!(!frame(&mut app).contains("hello-s1"));
+        // Attaching another session drops the conversation.
+        app.attach("s2".into());
+        assert!(app.chat.is_none());
+    }
+
+    #[test]
+    fn keys_typed_before_the_transcript_arrives_still_go_to_the_chat() {
+        use mine_core::session::View;
+        let (tx, mut rx) = unbounded_channel();
+        let mut app = App::new(tx, PathBuf::from("/p"), Size::new(120, 40));
+        let mut chat = shell("c1");
+        chat.meta.kind = Kind::Claude;
+        chat.meta.view = View::Chat;
+        app.on_msg(FromDaemon::Sessions {
+            sessions: vec![chat, shell("t1")],
+        });
+        assert!(matches!(&sent(&mut rx)[..], [ToDaemon::Attach { id, .. }] if id == "p-c1"));
+        // The Attach is out and its Transcript isn't back yet: typing and pasting still never become `Input`.
+        app.on_input(b"hi");
+        app.on_action(Action::Paste(b" there".to_vec()));
+        app.on_input(b"\r");
+        app.on_input(b"x");
+        let text = "hi there".into();
+        assert_eq!(
+            sent(&mut rx),
+            [ToDaemon::Send {
+                id: "p-c1".into(),
+                content: vec![mine_core::chat::Content::Text { text }],
+                priority: None,
+            }]
+        );
+        // The Transcript fills the conversation in and keeps what is being typed.
+        app.on_msg(FromDaemon::Transcript {
+            id: "p-c1".into(),
+            items: vec![chat_note("n1")],
+        });
+        let chat = app.chat.as_ref().unwrap();
+        assert_eq!(
+            (chat.transcript.items(), chat.input.as_str()),
+            (&[chat_note("n1")][..], "x")
+        );
+        // A terminal session has no conversation.
+        app.on_input(b"\x01n");
+        assert!(app.chat.is_none());
+    }
+
+    #[test]
+    fn wheel_scrolls_the_chat_and_a_key_returns_to_the_bottom() {
+        let (mut app, mut rx) = app(b"");
+        app.on_msg(FromDaemon::Transcript {
+            id: "s1".into(),
+            items: (0..100).map(|i| chat_note(&format!("n{i}"))).collect(),
+        });
+        let scroll = |app: &App| app.chat.as_ref().unwrap().scroll;
+        app.mouse(ev(MouseKind::WheelUp, 40, 5));
+        assert_eq!(scroll(&app), 3);
+        app.mouse(ev(MouseKind::WheelUp, 40, 5));
+        app.mouse(ev(MouseKind::WheelDown, 40, 5));
+        assert_eq!(scroll(&app), 3);
+        // A wheel outside the pane doesn't scroll.
+        app.mouse(ev(MouseKind::WheelUp, 10, 5));
+        assert_eq!(scroll(&app), 3);
+        // 100 lines in 38 rows above the input row: the top is 62 lines up, and the bottom is 0.
+        for _ in 0..30 {
+            app.mouse(ev(MouseKind::WheelUp, 40, 5));
+        }
+        assert_eq!(scroll(&app), 62);
+        for _ in 0..30 {
+            app.mouse(ev(MouseKind::WheelDown, 40, 5));
+        }
+        assert_eq!(scroll(&app), 0);
+        app.mouse(ev(MouseKind::WheelUp, 40, 5));
+        app.on_input(b"x");
+        assert_eq!(scroll(&app), 0);
+        assert!(sent(&mut rx).is_empty());
     }
 }
