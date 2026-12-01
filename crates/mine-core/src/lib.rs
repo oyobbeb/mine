@@ -2,6 +2,7 @@
 //! The daemon, holder process and terminal view (ratatui) are not here; they live in each executable.
 
 pub mod accounts;
+pub mod chat;
 pub mod conn;
 pub mod env;
 pub mod hooks;

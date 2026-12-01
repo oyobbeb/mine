@@ -1,14 +1,18 @@
-//! Holder process (`mine hold`). It owns one session's PTY and child process and relays them to
+//! Holder process (`mine hold`). It owns one session's PTY (or pipes) and child process and relays them to
 //! the daemon over a Unix socket.
 //!
 //! The PTY's owner lives outside the daemon so sessions survive daemon restarts and upgrades. That is why this
 //! process is deliberately kept small, so it almost never needs upgrading (std threads only, no tokio). It does just four things:
 //!
-//! 1. Open a PTY (80x24) and start the child. `Resize` changes the size.
-//! 2. Accumulate PTY output in a ring buffer and, if a daemon is connected, stream it live as `Output`.
+//! 1. Open a PTY (80x24) and start the child. `Resize` changes the size. In pipe mode (`--pipe --raw <file>`, for chat
+//!    sessions) the child gets stdin and stdout pipes instead and shares the holder's stderr, which the daemon points at the
+//!    session log. `Resize` does nothing there.
+//! 2. Accumulate output in a ring buffer and, if a daemon is connected, stream it live as `Output`. Pipe mode also appends
+//!    every output byte to the raw file, and `Hello.total` is where the ring ends in the file's offsets, so a daemon can tell
+//!    which bytes it has already seen.
 //! 3. Accept socket connections. There is only one connection at a time, so a new connection drops the previous one. A new
 //!    connection first receives `Hello` and one `Output` holding the whole ring (sent even if empty), then the live output.
-//! 4. On `Kill`, or when the child exits, close the listener so no new connections are accepted. When the child exits, write
+//! 4. On `Kill` (in pipe mode also SIGTERM, SIGINT or SIGHUP), or when the child exits, close the listener so no new connections are accepted. When the child exits, write
 //!    the exit code to the exit file, remove the socket file, send `Exited` and finish. If a holder started afresh for the same
 //!    session has taken over the socket path, the exit file and socket file are its own, so leave them alone.
 //!
@@ -19,13 +23,15 @@
 //! daemon connection only returns an error, and just that connection is dropped.
 
 use std::collections::VecDeque;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufReader, Read, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -84,6 +90,11 @@ impl Ring {
 /// the snapshot a new connection receives and the live output that follows.
 struct Hub {
     ring: Ring,
+    /// Pipe mode: the raw file every output byte is appended to. Dropped after a failed write, so the file stays a prefix of the output.
+    raw: Option<File>,
+    /// Where the ring ends. Pipe mode: the raw file's starting length plus every byte published, so the file's length until a
+    /// raw write fails, and past it after. PTY mode: the bytes published so far.
+    total: u64,
     conn: Option<Conn>,
     next_conn_id: u64,
     /// The `Exited` to send to a connection that attaches late, after the child has ended.
@@ -96,8 +107,16 @@ struct Conn {
 }
 
 impl Hub {
-    /// Appends output to the ring and sends it to the current connection. If the write fails, that connection is dropped.
+    /// Appends output to the raw file and the ring and sends it to the current connection. If the write fails, that connection
+    /// is dropped. Runs under the hub lock, so `Hello.total` and the ring a new connection gets always agree.
     fn publish(&mut self, data: &[u8]) {
+        if let Some(raw) = &mut self.raw
+            && let Err(e) = raw.write_all(data)
+        {
+            eprintln!("Couldn't write the raw file, so it stops at this point: {e}");
+            self.raw = None;
+        }
+        self.total += data.len() as u64;
         self.ring.push(data);
         let failed = match &self.conn {
             Some(conn) => write_msg(
@@ -127,7 +146,8 @@ struct Ctx {
     hub: Mutex<Hub>,
     /// Channel to the thread that writes PTY input. Kept separate so `Kill` and `Resize` handling doesn't stall when input blocks.
     input: Sender<Vec<u8>>,
-    master: Mutex<Box<dyn MasterPty + Send>>,
+    /// `None` in pipe mode.
+    master: Mutex<Option<Box<dyn MasterPty + Send>>>,
     child_pid: u32,
     /// Set after the child has been reaped. Checked so we don't send signals to a pid that no longer exists.
     exited: AtomicBool,
@@ -147,12 +167,14 @@ impl Ctx {
                 let _ = self.input.send(data);
             }
             HoldIn::Resize { cols, rows } => {
-                let _ = lock(&self.master).resize(PtySize {
-                    rows,
-                    cols,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
+                if let Some(master) = &*lock(&self.master) {
+                    let _ = master.resize(PtySize {
+                        rows,
+                        cols,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
             }
             HoldIn::Kill => self.kill(),
         }
@@ -180,7 +202,34 @@ impl Ctx {
     }
 }
 
-/// The child is the leader of a new session via `setsid`, so its pid is also the process group id. The signal reaches grandchildren in one go.
+/// Pipe mode has no PTY to hang the child up when the holder dies, so SIGTERM, SIGINT and SIGHUP run [`Ctx::kill`] instead of
+/// ending the holder: claude never outlives a signalled holder, and the holder ends as usual once its child has. The signals
+/// are blocked and taken by a thread of their own, so call this before any other thread starts, and each inherits the mask.
+/// The child, already started, keeps its own. ponytail: SIGKILL can't be caught; the daemon checking `Hello.child_pid` before
+/// a resume would cover it.
+fn kill_on_signal(ctx: &Arc<Ctx>) {
+    // SAFETY: `set` is a local that sigemptyset initialises before anything reads it; pthread_sigmask only reads it.
+    let set = unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        set
+    };
+    let ctx = Arc::clone(ctx);
+    thread::spawn(move || {
+        let mut sig = 0;
+        // SAFETY: sigwait reads `set` and writes `sig`, both this thread's own.
+        if unsafe { libc::sigwait(&set, &mut sig) } == 0 {
+            ctx.kill();
+        }
+    });
+}
+
+/// The child leads its own process group (a new session via `setsid` in PTY mode, `process_group(0)` in pipe mode), so its pid
+/// is also the process group id. The signal reaches grandchildren in one go.
 fn signal_group(pid: u32, sig: libc::c_int) {
     // SAFETY: killpg takes only integer arguments and touches no memory. The pid is greater than 0 (checked in run).
     unsafe { libc::killpg(pid as libc::pid_t, sig) };
@@ -219,13 +268,134 @@ impl Drop for SockGuard {
     }
 }
 
-/// Runs the holder process. Returns once the child has ended and cleanup is done.
+/// A started child: its pid, output and input, the PTY master (PTY mode only, for `Resize`), and a wait for its exit code
+/// (`None` if a signal ended it).
+struct Spawned {
+    pid: u32,
+    output: Box<dyn Read + Send>,
+    input: Box<dyn Write + Send>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    wait: Box<dyn FnOnce() -> Result<Option<i32>>>,
+}
+
+/// Starts the child on a new 80x24 PTY.
+fn spawn_pty(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: Vec<(String, String)>,
+) -> Result<Spawned> {
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .context("Couldn't open the PTY")?;
+    let mut cmd = CommandBuilder::new(program);
+    cmd.args(args);
+    cmd.cwd(cwd);
+    for (key, value) in env {
+        cmd.env(key, value);
+    }
+    let mut child = pair
+        .slave
+        .spawn_command(cmd)
+        .with_context(|| format!("Couldn't start the command: {program}"))?;
+    // If the slave stays open on this side, master reads won't end when the child exits.
+    drop(pair.slave);
+    let pid = child
+        .process_id()
+        .filter(|&pid| pid > 0)
+        .context("Couldn't determine the child pid")?;
+    let output = pair
+        .master
+        .try_clone_reader()
+        .context("Couldn't read from the PTY")?;
+    let input = pair
+        .master
+        .take_writer()
+        .context("Couldn't write to the PTY")?;
+    Ok(Spawned {
+        pid,
+        output,
+        input,
+        master: Some(pair.master),
+        wait: Box::new(move || {
+            let status = child
+                .wait()
+                .context("Couldn't wait for the child to exit")?;
+            Ok(match status.signal() {
+                Some(_) => None,
+                None => Some(status.exit_code() as i32),
+            })
+        }),
+    })
+}
+
+/// Starts the child with stdin and stdout piped. Its stderr is the holder's own, which the daemon points at the session log.
+fn spawn_pipe(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: Vec<(String, String)>,
+) -> Result<Spawned> {
+    let mut child = Command::new(program)
+        .args(args)
+        .current_dir(cwd)
+        .envs(env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        // Its own process group, so `signal_group` reaches grandchildren as in PTY mode.
+        .process_group(0)
+        .spawn()
+        .with_context(|| format!("Couldn't start the command: {program}"))?;
+    let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
+        bail!("The child's pipes are missing");
+    };
+    Ok(Spawned {
+        pid: child.id(),
+        output: Box::new(output),
+        input: Box::new(input),
+        master: None,
+        wait: Box::new(move || {
+            let status = child
+                .wait()
+                .context("Couldn't wait for the child to exit")?;
+            Ok(status.code())
+        }),
+    })
+}
+
+/// Opens the raw file for appending and returns it with its length, where this holder's output starts. A torn last line (the
+/// previous child or holder died mid-line) is closed with `\n` first, so the first new line doesn't glue onto it.
+fn open_raw(path: &Path) -> Result<(File, u64)> {
+    let open = || -> std::io::Result<(File, u64)> {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create(true)
+            .open(path)?;
+        let mut len = file.metadata()?.len();
+        let mut last = [0u8];
+        if len > 0 && file.read_at(&mut last, len - 1)? == 1 && last[0] != b'\n' {
+            file.write_all(b"\n")?;
+            len += 1;
+        }
+        Ok((file, len))
+    };
+    open().with_context(|| format!("Couldn't open the raw file: {}", path.display()))
+}
+
+/// Runs the holder process. Returns once the child has ended and cleanup is done. `raw: Some` is pipe mode.
 pub fn run(
     sock: &Path,
     exit_file: &Path,
     cwd: &Path,
     env: Vec<(String, String)>,
     argv: Vec<String>,
+    raw: Option<&Path>,
 ) -> Result<()> {
     let Some((program, args)) = argv.split_first() else {
         bail!("There is no command to run");
@@ -256,63 +426,51 @@ pub fn run(
     let (stop_tx, stop_rx) =
         UnixStream::pair().context("Couldn't create the socket that wakes the accept loop")?;
 
-    let pair = native_pty_system()
-        .openpty(PtySize {
-            rows: 24,
-            cols: 80,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .context("Couldn't open the PTY")?;
-    let mut cmd = CommandBuilder::new(program);
-    cmd.args(args);
-    cmd.cwd(cwd);
-    for (key, value) in env {
-        cmd.env(key, value);
-    }
-    let mut child = pair
-        .slave
-        .spawn_command(cmd)
-        .with_context(|| format!("Couldn't start the command: {program}"))?;
-    // If the slave stays open on this side, master reads won't end when the child exits.
-    drop(pair.slave);
-    let child_pid = child
-        .process_id()
-        .filter(|&pid| pid > 0)
-        .context("Couldn't determine the child pid")?;
-    let reader = pair
-        .master
-        .try_clone_reader()
-        .context("Couldn't read from the PTY")?;
-    let mut writer = pair
-        .master
-        .take_writer()
-        .context("Couldn't write to the PTY")?;
+    let (raw, total) = match raw {
+        Some(path) => {
+            let (file, len) = open_raw(path)?;
+            (Some(file), len)
+        }
+        None => (None, 0),
+    };
+    let pipe = raw.is_some();
+    let Spawned {
+        pid: child_pid,
+        output,
+        mut input,
+        master,
+        wait,
+    } = if pipe {
+        spawn_pipe(program, args, cwd, env)?
+    } else {
+        spawn_pty(program, args, cwd, env)?
+    };
 
     let (input_tx, input_rx) = mpsc::channel::<Vec<u8>>();
     let ctx = Arc::new(Ctx {
         hub: Mutex::new(Hub {
             ring: Ring::new(RING_CAP),
+            raw,
+            total,
             conn: None,
             next_conn_id: 0,
             done: None,
         }),
         input: input_tx,
-        master: Mutex::new(pair.master),
+        master: Mutex::new(master),
         child_pid,
         exited: AtomicBool::new(false),
         killing: AtomicBool::new(false),
         stop_accept: Mutex::new(Some(stop_tx)),
     });
+    if pipe {
+        kill_on_signal(&ctx);
+    }
 
-    // One thread writes PTY input, in order. Other handling doesn't stall even if the child isn't reading and the write blocks.
+    // One thread writes the child's input, in order. Other handling doesn't stall even if the child isn't reading and the write blocks.
     thread::spawn(move || {
         for data in input_rx {
-            if writer
-                .write_all(&data)
-                .and_then(|()| writer.flush())
-                .is_err()
-            {
+            if input.write_all(&data).and_then(|()| input.flush()).is_err() {
                 break;
             }
         }
@@ -322,7 +480,7 @@ pub fn run(
     {
         let ctx = Arc::clone(&ctx);
         thread::spawn(move || {
-            pump_output(reader, &ctx);
+            pump_output(output, &ctx);
             let _ = drained_tx.send(());
         });
     }
@@ -331,20 +489,14 @@ pub fn run(
         thread::spawn(move || accept_loop(listener, stop_rx, &ctx))
     };
 
-    let status = child
-        .wait()
-        .context("Couldn't wait for the child to exit")?;
+    let code = wait()?;
     ctx.exited.store(true, Ordering::SeqCst);
     // Confirm the listener is closed before announcing Exited. After that, a daemon attaching to this path finds the newly started holder.
     ctx.stop_accepting();
     let _ = accept.join();
-    // Briefly wait for the PTY to drain so the last output goes out before Exited.
+    // Briefly wait for the output to drain so the last of it goes out before Exited.
     let _ = drained_rx.recv_timeout(DRAIN_GRACE);
 
-    let code = match status.signal() {
-        Some(_) => None,
-        None => Some(status.exit_code() as i32),
-    };
     // If a newly started holder has taken the socket path, the exit file is theirs too.
     // Even if the file write fails, tell the daemon and then finish with an error.
     let written = if sock_guard.still_mine() {
@@ -423,6 +575,7 @@ fn attach(ctx: &Ctx, stream: &UnixStream) -> Option<u64> {
         &HoldOut::Hello {
             version: HOLD_VERSION,
             child_pid: ctx.child_pid,
+            total: hub.total,
         },
     )
     .ok()?;

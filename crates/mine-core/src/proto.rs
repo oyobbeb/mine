@@ -111,6 +111,11 @@ pub enum HoldOut {
     Hello {
         version: u32,
         child_pid: u32,
+        /// Where the ring that follows ends, counted in output bytes. Pipe mode counts from the start of `raw.jsonl`, so it is the
+        /// file's length unless a raw write failed: the file stops there and `total` goes on counting. PTY mode: bytes published
+        /// so far. A holder from before this field sends none (0); adding it kept `HOLD_VERSION` at 1.
+        #[serde(default)]
+        total: u64,
     },
     Output {
         #[serde(with = "b64")]

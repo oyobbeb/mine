@@ -26,6 +26,15 @@ fn spawn_hold(argv: &[&str]) -> Hold {
 
 /// Starts a holder process with `--env K=V` added.
 fn spawn_hold_with_env(argv: &[&str], env: &[&str]) -> Hold {
+    spawn(argv, env, None)
+}
+
+/// Starts a pipe-mode holder whose `raw.jsonl` already holds `raw`. Its stderr, which the child shares, goes to `hold.log`.
+fn spawn_pipe(argv: &[&str], raw: &[u8]) -> Hold {
+    spawn(argv, &[], Some(raw))
+}
+
+fn spawn(argv: &[&str], env: &[&str], raw: Option<&[u8]>) -> Hold {
     // Use a short path because of the Unix socket path limit (104 bytes on macOS).
     let dir = tempfile::Builder::new()
         .prefix("m")
@@ -33,8 +42,19 @@ fn spawn_hold_with_env(argv: &[&str], env: &[&str]) -> Hold {
         .unwrap();
     let sock = dir.path().join("h.sock");
     let exit = dir.path().join("exit");
-    let child = Command::new(env!("CARGO_BIN_EXE_mine"))
-        .args(["hold", "--sock"])
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_mine"));
+    cmd.arg("hold");
+    let mut stderr = Stdio::inherit();
+    if let Some(raw) = raw {
+        let path = dir.path().join("raw.jsonl");
+        std::fs::write(&path, raw).unwrap();
+        cmd.args(["--pipe", "--raw"]).arg(path);
+        stderr = std::fs::File::create(dir.path().join("hold.log"))
+            .unwrap()
+            .into();
+    }
+    let child = cmd
+        .arg("--sock")
         .arg(&sock)
         .arg("--exit")
         .arg(&exit)
@@ -45,7 +65,7 @@ fn spawn_hold_with_env(argv: &[&str], env: &[&str]) -> Hold {
         .args(argv)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
+        .stderr(stderr)
         .spawn()
         .unwrap();
     Hold {
@@ -53,6 +73,13 @@ fn spawn_hold_with_env(argv: &[&str], env: &[&str]) -> Hold {
         exit,
         child,
         _dir: dir,
+    }
+}
+
+impl Hold {
+    /// A file in the holder's temp folder.
+    fn file(&self, name: &str) -> Vec<u8> {
+        std::fs::read(self._dir.path().join(name)).unwrap()
     }
 }
 
@@ -121,6 +148,18 @@ impl Client {
 
     fn recv(&mut self) -> HoldOut {
         self.try_recv().expect("the connection dropped")
+    }
+
+    /// Collects every `Output` up to `Exited`, and returns them with it.
+    fn read_to_exit(&mut self) -> (Vec<u8>, HoldOut) {
+        let mut out = Vec::new();
+        loop {
+            match self.recv() {
+                HoldOut::Output { data } => out.extend(data),
+                HoldOut::Hello { .. } => {}
+                exited => return (out, exited),
+            }
+        }
     }
 
     fn send(&mut self, msg: HoldIn) {
@@ -214,7 +253,10 @@ fn child_starts_in_cwd_with_extra_env() {
 fn hello_reports_child_pid_and_first_output_is_the_ring() {
     let h = spawn_hold(&["sh", "-c", "printf first; cat"]);
     let mut c = connect(&h.sock);
-    let HoldOut::Hello { version, child_pid } = c.recv() else {
+    let HoldOut::Hello {
+        version, child_pid, ..
+    } = c.recv()
+    else {
         panic!("the first message isn't Hello");
     };
     assert_eq!(version, 1);
@@ -324,4 +366,64 @@ fn stops_accepting_once_killed() {
     // Refuse the new connection before SIGKILL (after 2 seconds).
     wait_until(1000, || UnixStream::connect(&h.sock).is_err());
     wait_until(5000, || h.exit.exists());
+}
+
+#[test]
+fn pipe_mode_relays_stdin_and_stdout() {
+    let h = spawn_pipe(&["sh", "-c", "while read l; do echo \"got $l\"; done"], b"");
+    let mut c = connect(&h.sock);
+    assert!(matches!(c.recv(), HoldOut::Hello { total: 0, .. }));
+    c.send(HoldIn::Input {
+        data: b"a\n".to_vec(),
+    });
+    assert!(c.read_until_contains("got a\n"));
+    assert_eq!(h.file("raw.jsonl"), b"got a\n");
+    let mut c2 = connect(&h.sock);
+    assert!(matches!(c2.recv(), HoldOut::Hello { total: 6, .. }));
+    assert_eq!(
+        c2.recv(),
+        HoldOut::Output {
+            data: b"got a\n".to_vec()
+        }
+    );
+}
+
+#[test]
+fn pipe_mode_appends_after_a_torn_line() {
+    let h = spawn_pipe(&["sh", "-c", "cat"], b"x");
+    let mut c = connect(&h.sock);
+    assert!(matches!(c.recv(), HoldOut::Hello { total: 2, .. }));
+    assert_eq!(h.file("raw.jsonl"), b"x\n");
+    c.send(HoldIn::Input {
+        data: b"hi\n".to_vec(),
+    });
+    assert!(c.read_until_contains("hi\n"));
+    assert_eq!(h.file("raw.jsonl"), b"x\nhi\n");
+}
+
+#[test]
+fn pipe_mode_stderr_stays_out_of_stdout() {
+    let h = spawn_pipe(&["sh", "-c", "read x; echo err >&2; echo out"], b"");
+    let mut c = connect(&h.sock);
+    c.send(HoldIn::Input {
+        data: b"\n".to_vec(),
+    });
+    let (out, exited) = c.read_to_exit();
+    assert_eq!(out, b"out\n");
+    assert_eq!(exited, HoldOut::Exited { code: Some(0) });
+    assert_eq!(h.file("raw.jsonl"), b"out\n");
+    assert_eq!(h.file("hold.log"), b"err\n");
+}
+
+#[test]
+fn pipe_mode_kill_writes_the_exit_file() {
+    let h = spawn_pipe(&["sh", "-c", "cat"], b"");
+    let mut c = connect(&h.sock);
+    c.recv();
+    c.send(HoldIn::Kill);
+    let (_, exited) = c.read_to_exit();
+    assert!(matches!(exited, HoldOut::Exited { .. }));
+    let text = std::fs::read_to_string(&h.exit).unwrap();
+    assert!(text == "signal" || text.parse::<i32>().is_ok(), "{text}");
+    wait_until(2000, || !h.sock.exists());
 }

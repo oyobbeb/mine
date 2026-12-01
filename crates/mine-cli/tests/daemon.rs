@@ -1245,6 +1245,7 @@ fn badly_answering_holder_keeps_session_on_restart() {
             let hello = HoldOut::Hello {
                 version: 999,
                 child_pid: 1,
+                total: 0,
             };
             let _ = write_msg(&mut &conn, &hello);
             open.push(conn);

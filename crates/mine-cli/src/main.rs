@@ -46,9 +46,15 @@ enum Cmd {
     Profile(profile_cmd::Cmd),
     /// Open the desktop app: the installed mine.app, else a `mine-app` next to `mine` or on PATH.
     App,
-    /// Holder process that owns a session's PTY. The daemon starts it.
+    /// Holder process that owns a session's PTY, or its pipes for a chat session. The daemon starts it.
     #[command(hide = true)]
     Hold {
+        /// Pipe mode: the child gets stdin and stdout pipes instead of a PTY, and its stdout is also appended to `--raw`.
+        #[arg(long, requires = "raw")]
+        pipe: bool,
+        /// The file pipe mode appends the child's stdout to (`sessions/<id>/raw.jsonl`).
+        #[arg(long, requires = "pipe")]
+        raw: Option<PathBuf>,
         /// Unix socket path the daemon connects to.
         #[arg(long)]
         sock: PathBuf,
@@ -194,7 +200,9 @@ fn main() -> Result<()> {
             cwd,
             env,
             argv,
-        }) => hold::run(&sock, &exit, &cwd, env, argv)?,
+            pipe: _,
+            raw,
+        }) => hold::run(&sock, &exit, &cwd, env, argv, raw.as_deref())?,
         // A hook must not block or fail the stock CLI: it exits 0 and prints nothing, and a failure goes to logs/hooks.log.
         // Without a state directory there is nowhere to note it.
         Some(Cmd::Event { dir, ask }) => {
