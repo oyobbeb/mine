@@ -18,4 +18,5 @@ futures.workspace = true
 gpui = { version = "=0.2.2", features = ["runtime_shaders"] }
 gpui-component = "=0.4.1"
 mine-core = { path = "../mine-core" }
+serde_json.workspace = true
 toml.workspace = true

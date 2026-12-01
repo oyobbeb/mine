@@ -5,15 +5,17 @@ use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use mine_core::chat::{Body, With};
 use mine_core::hooks::now_ms;
 use mine_core::launch::{self, Choice};
 use mine_core::link::LinkEvent;
 use mine_core::profiles::ProfileInfo;
 use mine_core::proto::{FromDaemon, PresenceReport, ToDaemon};
 use mine_core::screen::Screen;
-use mine_core::session::{NewSession, SessionInfo, SessionState};
+use mine_core::session::{NewSession, SessionInfo, SessionState, View};
 use mine_core::view::{self, Group, STATES};
 
+use crate::chat::{Button, ChatState, ListChange};
 use crate::terminal::mouse::Mouse;
 use crate::theme;
 
@@ -21,6 +23,8 @@ use crate::theme;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Effect {
     Send(ToDaemon),
+    /// The attached chat session's list rows changed.
+    List(ListChange),
 }
 
 /// What ⌘W should do. Decided by [`Model::close`].
@@ -45,6 +49,8 @@ pub struct Pending {
     pub since: Instant,
 }
 
+/// The size a chat session's `Attach` carries when the terminal pane was never drawn. It has no PTY, so any size does.
+const CHAT_GRID: (u16, u16) = (80, 24);
 /// Waits this long for the answer to `New`. Past that, it drops the wait and shows [`START_FAILED`].
 pub const PENDING_TIMEOUT: Duration = Duration::from_secs(5);
 /// The created session never showed up in the list (the shell ended right away, or no answer came).
@@ -126,6 +132,8 @@ pub struct Model {
     /// The attached session's screen. On `Snapshot` it is rebuilt at the pane size and fed; `Output` is fed on top. When the
     /// attached session changes, it is dropped and a new `Snapshot` is awaited.
     pub screen: Option<Screen>,
+    /// The attached chat session's conversation, from its `Transcript`. Dropped when the attached session changes, like `screen`.
+    pub chat: Option<ChatState>,
     /// The terminal pane's selection and mouse press. It is screen cells, so it is dropped when the cells under it
     /// change: the view scrolls, the pane is resized, a snapshot replaces the screen, or another session is attached.
     pub mouse: Mouse,
@@ -167,6 +175,7 @@ impl Model {
             message: None,
             grid: None,
             screen: None,
+            chat: None,
             mouse: Mouse::default(),
             attach_sent: false,
             listed: false,
@@ -302,9 +311,24 @@ impl Model {
                 self.profiles = profiles;
                 Vec::new()
             }
-            // The connection checked the version. A screen for another session was sent before the attached session changed, so drop it.
-            // The connection already skips unknown messages, `AskReply` only goes to a hook's own connection, and the app doesn't show
-            // chat sessions yet.
+            // A chat session's `Attach` answer, also after a reconnect: the whole conversation again.
+            LinkEvent::Msg(FromDaemon::Transcript { id, items }) if self.is_attached(&id) => {
+                let (chat, change) = ChatState::new(items);
+                self.chat = Some(chat);
+                vec![Effect::List(change)]
+            }
+            LinkEvent::Msg(FromDaemon::Item { id, item }) if self.is_attached(&id) => {
+                let change = self.chat.as_mut().map(|chat| chat.apply(item));
+                change.map(Effect::List).into_iter().collect()
+            }
+            LinkEvent::Msg(FromDaemon::ItemDelta { id, item_id, text })
+                if self.is_attached(&id) =>
+            {
+                let change = self.chat.as_mut().and_then(|c| c.delta(&item_id, &text));
+                change.map(Effect::List).into_iter().collect()
+            }
+            // The connection checked the version. A screen or conversation for another session was sent before the attached session
+            // changed, so drop it. The connection already skips unknown messages, and `AskReply` only goes to a hook's own connection.
             LinkEvent::Msg(
                 FromDaemon::Hello { .. }
                 | FromDaemon::Snapshot { .. }
@@ -416,15 +440,22 @@ impl Model {
     fn detach(&mut self) {
         self.attached = None;
         self.screen = None;
+        self.chat = None;
         // A press the old session holds is dropped too: its release must not go to the next session.
         self.mouse = Mouse::default();
         self.attach_sent = false;
     }
 
     /// Sends the not-yet-sent `Attach` of the attached session at the current pane size. Deferred if the pane size is
-    /// unknown, there is no connection, or the connection's first list hasn't arrived yet.
+    /// unknown, there is no connection, or the connection's first list hasn't arrived yet. A chat session has no PTY, so it doesn't
+    /// wait for the terminal pane: it attaches at [`CHAT_GRID`].
     fn send_attach(&mut self) -> Vec<Effect> {
-        match (&self.attached, self.grid) {
+        let grid = if self.chat_attached() {
+            Some(self.grid.unwrap_or(CHAT_GRID))
+        } else {
+            self.grid
+        };
+        match (&self.attached, grid) {
             (Some(id), Some((cols, rows)))
                 if self.connected && self.listed && !self.attach_sent =>
             {
@@ -675,6 +706,7 @@ impl Model {
             screen.resize(cols, rows);
         }
         match &self.attached {
+            Some(_) if self.chat_attached() => Vec::new(),
             // `attach_sent` is on only while there is a connection (turned off when it drops).
             Some(id) if self.attach_sent => vec![Effect::Send(ToDaemon::Resize {
                 id: id.clone(),
@@ -709,9 +741,10 @@ impl Model {
             .map(|p| p.request)
     }
 
-    /// Allow (`allow`) or Deny for `request` of session `id`: the one the clicked row or tab showed, not whichever is pending now. A
-    /// request that has been decided or let go since is ignored by the daemon.
-    pub fn answer(&self, id: &str, request: u64, allow: bool) -> Vec<Effect> {
+    /// Allow (`allow`) or Deny for `request` of session `id`: the one the clicked row, tab or card showed, not whichever is pending
+    /// now. `with` is what a chat card adds (Always allow, a Question's answers). A request that has been decided or let go since is
+    /// ignored by the daemon.
+    pub fn answer(&self, id: &str, request: u64, allow: bool, with: Option<With>) -> Vec<Effect> {
         if !(self.ask && self.connected) {
             return Vec::new();
         }
@@ -719,8 +752,63 @@ impl Model {
             id: id.to_string(),
             request,
             allow,
-            with: None,
+            with,
         })]
+    }
+
+    /// The attached session is a chat session.
+    pub fn chat_attached(&self) -> bool {
+        let attached = self.attached.as_deref().and_then(|id| self.session(id));
+        attached.is_some_and(|s| s.meta.view == View::Chat)
+    }
+
+    /// A key in the chat pane. With an empty input, `y` and `n` answer the oldest open request when it's an Approval or a Plan (a
+    /// Question has its buttons); `escape` stops the turn.
+    pub fn chat_key(&mut self, key: &str, input_empty: bool) -> Vec<Effect> {
+        let Some(id) = self.attached.clone().filter(|_| self.chat_attached()) else {
+            return Vec::new();
+        };
+        match key {
+            "escape" if self.connected => vec![Effect::Send(ToDaemon::Interrupt { id })],
+            "y" | "n" if input_empty => {
+                let open = self.chat.as_ref().and_then(ChatState::open_request);
+                let open = open.filter(|i| !matches!(i.body, Body::Question { .. }));
+                match open.and_then(mine_core::chat::open_request) {
+                    Some(request) => self.answer(&id, request, key == "y", None),
+                    None => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A button on request card `item_id` of the attached chat session: it answers that card's request, whichever is oldest. A
+    /// Question's pick answers only once nothing is left to choose. A request answered or let go since sends nothing.
+    pub fn press(&mut self, item_id: &str, button: Button) -> Vec<Effect> {
+        let (Some(id), Some(chat)) = (self.attached.clone(), &mut self.chat) else {
+            return Vec::new();
+        };
+        let Some(request) = chat
+            .transcript
+            .get(item_id)
+            .and_then(mine_core::chat::open_request)
+        else {
+            return Vec::new();
+        };
+        let (allow, with) = match button {
+            Button::Allow => (true, None),
+            Button::Deny => (false, None),
+            Button::Always => (true, Some(With::Always)),
+            Button::Pick(question, option) => match chat.pick(item_id, question, option) {
+                Some(answers) => (true, Some(answers)),
+                None => return Vec::new(),
+            },
+            Button::Submit => match chat.answers(item_id) {
+                Some(answers) => (true, Some(answers)),
+                None => return Vec::new(),
+            },
+        };
+        self.answer(&id, request, allow, with)
     }
 
     /// Sends key input and paste to the attached session. A scrolled-back screen is returned to the bottom. With no
@@ -852,9 +940,12 @@ pub fn status_text(s: &SessionInfo) -> (&str, bool) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::chat::tests::{item, note, question};
     use alacritty_terminal::grid::Dimensions;
+    use mine_core::chat::{Answered, Item};
     use mine_core::profiles::ProfileKind;
-    use mine_core::session::{Kind, Meta, Restore, View};
+    use mine_core::session::{Kind, Meta, Restore};
+    use serde_json::json;
 
     fn s(project: &str, name: &str, state: SessionState) -> SessionInfo {
         SessionInfo {
@@ -1832,14 +1923,23 @@ pub(crate) mod tests {
         let m = asking(vec![held("t1", 7), held("t2", 9)]);
         let (first, second) = (m.answerable(&m.sessions[0]), m.answerable(&m.sessions[1]));
         assert_eq!((first, second), (Some(7), Some(9)));
-        assert_eq!(m.answer("k-t2", 9, true), [answer_msg("k-t2", 9, true)]);
-        assert_eq!(m.answer("k-t1", 7, true), [answer_msg("k-t1", 7, true)]);
+        assert_eq!(
+            m.answer("k-t2", 9, true, None),
+            [answer_msg("k-t2", 9, true)]
+        );
+        assert_eq!(
+            m.answer("k-t1", 7, true, None),
+            [answer_msg("k-t1", 7, true)]
+        );
     }
 
     #[test]
     fn deny_button_sends_deny() {
         let m = asking(vec![held("t1", 7)]);
-        assert_eq!(m.answer("k-t1", 7, false), [answer_msg("k-t1", 7, false)]);
+        assert_eq!(
+            m.answer("k-t1", 7, false, None),
+            [answer_msg("k-t1", 7, false)]
+        );
     }
 
     #[test]
@@ -1853,11 +1953,212 @@ pub(crate) mod tests {
         old.on_link(LinkEvent::Connected(vec!["presence".into()]));
         listed(&mut old, vec![held("t1", 7)]);
         assert_eq!(old.answerable(&old.sessions[0]), None);
-        assert!(old.answer("k-t1", 7, true).is_empty());
+        assert!(old.answer("k-t1", 7, true, None).is_empty());
         // Nothing goes out while disconnected.
         let mut m = asking(vec![held("t1", 7)]);
         m.on_link(LinkEvent::Disconnected("gone".into()));
         assert_eq!(m.answerable(&m.sessions[0]), None);
-        assert!(m.answer("k-t1", 7, true).is_empty());
+        assert!(m.answer("k-t1", 7, true, None).is_empty());
+    }
+
+    /// A Claude chat session of `/p`.
+    fn chat_row(name: &str) -> SessionInfo {
+        let mut row = s("/p", name, SessionState::Idle);
+        row.meta.kind = Kind::Claude;
+        row.meta.view = View::Chat;
+        row
+    }
+
+    fn transcript(id: &str, items: Vec<Item>) -> LinkEvent {
+        LinkEvent::Msg(FromDaemon::Transcript {
+            id: id.into(),
+            items,
+        })
+    }
+
+    fn item_msg(id: &str, item: Item) -> LinkEvent {
+        LinkEvent::Msg(FromDaemon::Item {
+            id: id.into(),
+            item,
+        })
+    }
+
+    fn delta_msg(id: &str, item_id: &str, text: &str) -> LinkEvent {
+        LinkEvent::Msg(FromDaemon::ItemDelta {
+            id: id.into(),
+            item_id: item_id.into(),
+            text: text.into(),
+        })
+    }
+
+    /// A model on a daemon that announced `ask` and `chat`, attached to chat session `c1` of `/p` (listed with `c2`), whose
+    /// transcript is `items`.
+    fn chatting(items: Vec<Item>) -> Model {
+        let mut m = Model::new(PathBuf::from("/p"));
+        m.on_link(LinkEvent::Connected(vec!["ask".into(), "chat".into()]));
+        listed(&mut m, vec![chat_row("c1"), chat_row("c2")]);
+        assert_eq!(m.attached.as_deref(), Some("k-c1"));
+        let rows = items.iter().filter(|i| i.parent.is_none()).count();
+        assert_eq!(
+            m.on_link(transcript("k-c1", items)),
+            [Effect::List(ListChange::Reset(rows))]
+        );
+        m
+    }
+
+    fn approval(id: &str, request: u64, suggestions: bool) -> Item {
+        let body = Body::Approval {
+            request,
+            rid: format!("r{request}"),
+            tool: "Bash".into(),
+            summary: "Bash(npm run test:e2e)".into(),
+            input: json!({"command": "npm run test:e2e"}),
+            suggestions: suggestions.then(|| json!([])),
+            answer: None,
+        };
+        item(id, body)
+    }
+
+    fn plan(id: &str, request: u64) -> Item {
+        let body = Body::Plan {
+            request,
+            rid: format!("r{request}"),
+            input: json!({}),
+            plan: "1. Swap the order".into(),
+            answer: None,
+        };
+        item(id, body)
+    }
+
+    fn answer_with(request: u64, allow: bool, with: Option<With>) -> Effect {
+        Effect::Send(ToDaemon::Answer {
+            id: "k-c1".into(),
+            request,
+            allow,
+            with,
+        })
+    }
+
+    fn interrupt() -> Effect {
+        Effect::Send(ToDaemon::Interrupt { id: "k-c1".into() })
+    }
+
+    #[test]
+    fn chat_keys_answer_and_stop() {
+        let mut m = chatting(vec![approval("a", 7, false)]);
+        assert_eq!(m.chat_key("y", true), [answer_with(7, true, None)]);
+        assert_eq!(m.chat_key("n", true), [answer_with(7, false, None)]);
+        // With text in the input, y and n are typing.
+        assert!(m.chat_key("y", false).is_empty());
+        assert_eq!(m.chat_key("escape", false), [interrupt()]);
+        assert!(m.chat_key("x", true).is_empty());
+        // No open request: y does nothing, Esc still stops the turn.
+        let mut answered = approval("a", 7, false);
+        if let Some(answer) = mine_core::chat::answer_of(&mut answered.body) {
+            *answer = Some(Answered::Allowed);
+        }
+        let mut m = chatting(vec![answered]);
+        assert!(m.chat_key("y", true).is_empty());
+        assert_eq!(m.chat_key("escape", true), [interrupt()]);
+        // A Plan takes them too.
+        let mut m = chatting(vec![plan("p", 3)]);
+        assert_eq!(m.chat_key("n", true), [answer_with(3, false, None)]);
+        // The oldest open request is a Question, which its buttons answer: y and n wait for it.
+        let mut m = chatting(vec![question("q", 2, &[false]), approval("a", 7, false)]);
+        assert!(m.chat_key("y", true).is_empty());
+        // A terminal session takes no chat keys.
+        let mut m = attached_t1();
+        assert!(m.chat_key("escape", true).is_empty());
+    }
+
+    #[test]
+    fn card_buttons_send_their_answers() {
+        let items = vec![
+            approval("a", 1, true),
+            question("q", 2, &[false, true]),
+            question("one", 4, &[false]),
+            question("two", 5, &[false, false]),
+            plan("p", 3),
+        ];
+        let mut m = chatting(items);
+        assert_eq!(
+            m.press("a", Button::Always),
+            [answer_with(1, true, Some(With::Always))]
+        );
+        assert_eq!(m.press("a", Button::Allow), [answer_with(1, true, None)]);
+        assert_eq!(m.press("a", Button::Deny), [answer_with(1, false, None)]);
+        // Picks gather until Submit, which answers in question order.
+        assert!(m.press("q", Button::Pick(1, 2)).is_empty());
+        assert!(m.press("q", Button::Submit).is_empty());
+        assert!(m.press("q", Button::Pick(0, 0)).is_empty());
+        let answers = With::Answers(vec!["a".into(), "c".into()]);
+        assert_eq!(
+            m.press("q", Button::Submit),
+            [answer_with(2, true, Some(answers))]
+        );
+        // One single-select question answers on its pick.
+        let answers = With::Answers(vec!["b".into()]);
+        assert_eq!(
+            m.press("one", Button::Pick(0, 1)),
+            [answer_with(4, true, Some(answers))]
+        );
+        // Several single-select questions send nothing on their picks, only from Submit (Ruling T7-R5).
+        assert!(m.press("two", Button::Pick(0, 0)).is_empty());
+        assert!(m.press("two", Button::Pick(1, 2)).is_empty());
+        let answers = With::Answers(vec!["a".into(), "c".into()]);
+        assert_eq!(
+            m.press("two", Button::Submit),
+            [answer_with(5, true, Some(answers))]
+        );
+        // Approve and Keep planning.
+        assert_eq!(m.press("p", Button::Allow), [answer_with(3, true, None)]);
+        assert_eq!(m.press("p", Button::Deny), [answer_with(3, false, None)]);
+        assert!(m.press("gone", Button::Allow).is_empty());
+    }
+
+    #[test]
+    fn chat_attach_does_not_wait_for_the_terminal_grid() {
+        let mut m = Model::new(PathBuf::from("/p"));
+        m.on_link(LinkEvent::Connected(vec!["chat".into()]));
+        assert!(m.grid.is_none());
+        let rows = vec![chat_row("c1"), s("/p", "t1", SessionState::Idle)];
+        assert_eq!(listed(&mut m, rows), [attach_at("k-c1", 80, 24)]);
+        // No PTY to resize.
+        assert!(m.set_grid(100, 30).is_empty());
+        // A terminal session attaches at the pane's size.
+        assert_eq!(m.attach("k-t1"), [attach_at("k-t1", 100, 30)]);
+    }
+
+    #[test]
+    fn transcript_for_another_session_is_dropped() {
+        let mut m = chatting(vec![note("a")]);
+        assert!(
+            m.on_link(transcript("k-c2", vec![note("x"), note("y")]))
+                .is_empty()
+        );
+        assert!(m.on_link(item_msg("k-c2", note("z"))).is_empty());
+        assert!(m.on_link(delta_msg("k-c2", "a", "x")).is_empty());
+        assert_eq!(m.chat.as_ref().map(ChatState::rows), Some(1));
+        // The attached session's own change its conversation.
+        let added = ListChange::Splice {
+            at: 1,
+            remove: 0,
+            insert: 1,
+        };
+        assert_eq!(
+            m.on_link(item_msg("k-c1", note("b"))),
+            [Effect::List(added)]
+        );
+    }
+
+    #[test]
+    fn switching_sessions_drops_the_chat() {
+        let mut m = chatting(vec![note("a")]);
+        assert!(m.chat.is_some());
+        assert_eq!(m.attach("k-c2"), [attach_at("k-c2", 80, 24)]);
+        assert!(m.chat.is_none());
+        // Until its own Transcript comes, there is nothing for an Item to go into.
+        assert!(m.on_link(item_msg("k-c2", note("b"))).is_empty());
+        assert!(m.chat.is_none());
     }
 }

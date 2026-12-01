@@ -14,11 +14,12 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::prelude::FluentBuilder;
 use gpui::{
     App, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, PathPromptOptions, PromptButton, PromptLevel, Render, Styled,
-    Subscription, Task, Window, WindowAppearance, WindowId, div, px,
+    KeyDownEvent, ListAlignment, ListState, ParentElement, PathPromptOptions, PromptButton,
+    PromptLevel, Render, Styled, Subscription, Task, Window, WindowAppearance, WindowId, div, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{InteractiveElementExt, h_flex, v_flex};
+use mine_core::chat::With;
 use mine_core::launch::Choice;
 use mine_core::link::{DaemonLink, LinkEvent};
 use mine_core::paths::State;
@@ -31,6 +32,7 @@ use crate::actions::{
     CONTEXT, CloseSession, NewTask, NextProject, NextSession, PrevProject, PrevSession, SelectTab,
     ToggleSidebar,
 };
+use crate::chat::{self, ListChange};
 use crate::glass::{self, INSET};
 use crate::model::{Close, Effect, Model, PENDING_TIMEOUT};
 use crate::terminal::{self, Pane};
@@ -41,6 +43,8 @@ use crate::{appearance, launcher, sidebar, tabs};
 const LINK_BATCH: usize = 256;
 /// The shortest wait of the presence heartbeat task.
 const BEAT_MIN: Duration = Duration::from_secs(1);
+/// How far past the chat pane's edges its list lays rows out, so scrolling doesn't show them pop in.
+const CHAT_OVERDRAW: f32 = 400.;
 
 pub struct Workspace {
     pub model: Model,
@@ -53,6 +57,9 @@ pub struct Workspace {
     focus: FocusHandle,
     /// The terminal pane's view state (focus, pane position, wheel remainder, link press, sync timer).
     pub(crate) term: Pane,
+    /// The attached chat session's conversation rows, bottom-anchored like a chat log (Ruling M-R1). `Effect::List` resets or splices it as
+    /// the model's rows change, so an event never rebuilds the whole list.
+    pub(crate) chat_list: ListState,
     /// Whether the project picker is expanded.
     pub picker_open: bool,
     /// The launcher's `n` input box and its Enter subscription. Created and dropped to follow `model.typing`.
@@ -113,6 +120,7 @@ impl Workspace {
             state,
             focus: cx.focus_handle(),
             term: Pane::new(cx),
+            chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
             picker_open: false,
             typed: None,
             pending_timer: None,
@@ -155,6 +163,10 @@ impl Workspace {
             match effect {
                 Effect::Send(msg) => {
                     let _ = self.tx.unbounded_send(msg);
+                }
+                Effect::List(ListChange::Reset(rows)) => self.chat_list.reset(rows),
+                Effect::List(ListChange::Splice { at, remove, insert }) => {
+                    self.chat_list.splice(at..at + remove, insert)
                 }
             }
         }
@@ -276,8 +288,8 @@ impl Workspace {
     }
 
     /// A row's or tab's Allow or Deny. The list changes when the daemon publishes the decision, so there is nothing to redraw here.
-    pub fn answer(&mut self, id: &str, request: u64, allow: bool) {
-        let effects = self.model.answer(id, request, allow);
+    pub fn answer(&mut self, id: &str, request: u64, allow: bool, with: Option<With>) {
+        let effects = self.model.answer(id, request, allow, with);
         self.apply(effects);
     }
 
@@ -517,6 +529,9 @@ fn center(ws: &Workspace, window: &Window, cx: &mut Context<Workspace>) -> impl 
         .child(if m.launcher_open() {
             // No live session sits under the launcher, so the pane is a plain panel there (Ruling G-R3).
             pane.child(launcher::render(ws, cx))
+        } else if m.chat_attached() {
+            // The mockup's chat pane is the plain panel: a conversation is glass like the task list.
+            pane.child(chat::view::render(ws, cx))
         } else {
             // The terminal fill covers the wallpaper, so session output reads as it always has (Ruling G-R2).
             pane.bg(t.terminal.hsla())

@@ -119,9 +119,31 @@ pub struct Theme {
     pub working: Tint,
     pub done: Tint,
     pub idle: Tint,
-    /// The fill and the edge of a row that waits for approval.
+    /// The fill and the edge of a row that waits for approval. A chat session's request cards (Approval, Question, Plan) wear them too.
     pub row_pending: Tint,
     pub row_pending_edge: Tint,
+    /// Status symbols and counts that went wrong: a failed tool's ✗, a diff's −N.
+    pub error: Tint,
+    /// The sunken fill on the chat pane: tool rows, the Edit card and code blocks.
+    pub scrim: Tint,
+    /// The fill behind inline code in Markdown. gpui-component paints it as a text-run background in its `accent`, which the chat
+    /// pane sets to this only while its Markdown lays out (Rulings T7-R1, T7-R2).
+    pub code_inline: Tint,
+    /// The tint of a diff's added and removed lines, on the Edit card's `scrim`, and their text.
+    pub diff_add: Tint,
+    pub diff_remove: Tint,
+    pub diff_add_text: Tint,
+    pub diff_remove_text: Tint,
+    /// The subagent card: a glass fill fainter than the message bubble (`panel_strong`).
+    pub subagent_card: Tint,
+    /// A queued message's bubble: half the bubble's fill (Ruling M-R2). Its text is `text_secondary`.
+    pub bubble_queued: Tint,
+    /// The command box on a request card, and the key hint pills on its plain buttons. Where the card's stack is at the 0.92 alpha
+    /// cap (`balanced`) they are clear (alpha 0), and show by their text alone, like the launcher's key capsules (Ruling G-R15).
+    pub command: Tint,
+    pub kbd: Tint,
+    /// A key hint's pill on an `accent` button. It sits on a solid fill, so it stays translucent in the opaque palettes too.
+    pub accent_kbd: Tint,
     /// The weight of `text_secondary` and `text_tertiary`: one step heavier in `clear`, where more wallpaper shows behind them.
     pub secondary_weight: FontWeight,
 }
@@ -154,6 +176,19 @@ impl Theme {
             idle: Tint::solid(0xa6aab3),
             row_pending: tint(0xe5c07b, 0.08),
             row_pending_edge: tint(0xe5c07b, 0.45),
+            // The stack has 0.08 left under the cap: a faint scrim, and diff tints on it.
+            error: Tint::solid(0xf59aa1),
+            scrim: tint(0x000000, 0.04),
+            code_inline: tint(0x000000, 0.06),
+            diff_add: tint(0x98c379, 0.04),
+            diff_remove: tint(0xe06c75, 0.04),
+            diff_add_text: Tint::solid(0xc3e0ad),
+            diff_remove_text: Tint::solid(0xf8c8cc),
+            subagent_card: tint(0xffffff, 0.04),
+            bubble_queued: tint(0xffffff, 0.04),
+            command: tint(0x000000, 0.0),
+            kbd: tint(0xffffff, 0.0),
+            accent_kbd: tint(0x000000, 0.12),
             secondary_weight: FontWeight::NORMAL,
         }
     }
@@ -184,6 +219,18 @@ impl Theme {
             idle: Tint::solid(0x5a5a5f),
             row_pending: tint(0xe5c07b, 0.10),
             row_pending_edge: tint(0x9a6a12, 0.55),
+            error: Tint::solid(0x9e3024),
+            scrim: tint(0x000000, 0.04),
+            code_inline: tint(0x000000, 0.06),
+            diff_add: tint(0x3e8e2f, 0.06),
+            diff_remove: tint(0xc4473a, 0.06),
+            diff_add_text: Tint::solid(0x1a4a14),
+            diff_remove_text: Tint::solid(0x7a2018),
+            subagent_card: tint(0xffffff, 0.05),
+            bubble_queued: tint(0xffffff, 0.05),
+            command: tint(0xffffff, 0.0),
+            kbd: tint(0x000000, 0.0),
+            accent_kbd: tint(0x000000, 0.10),
             secondary_weight: FontWeight::NORMAL,
         }
     }
@@ -206,6 +253,16 @@ impl Theme {
             done: Tint::solid(0xb5d99c),
             idle: Tint::solid(0xc0c3ca),
             row_pending: tint(0xe5c07b, 0.12),
+            // The mockup's own fills: the stack has room for them here.
+            error: Tint::solid(0xffa8ae),
+            scrim: tint(0x000000, 0.18),
+            code_inline: tint(0x000000, 0.22),
+            diff_add: tint(0x98c379, 0.14),
+            diff_remove: tint(0xe06c75, 0.14),
+            subagent_card: tint(0xffffff, 0.06),
+            bubble_queued: tint(0xffffff, 0.07),
+            command: tint(0x000000, 0.18),
+            kbd: tint(0xffffff, 0.12),
             secondary_weight: FontWeight::MEDIUM,
             ..Theme::dark_glass()
         }
@@ -218,13 +275,21 @@ impl Theme {
         Theme {
             window_tint: tint(0xffffff, 0.26),
             panel: tint(0xffffff, 0.45),
-            text_secondary: Tint::solid(0x2e2e31),
+            text_secondary: Tint::solid(0x262629),
             text_tertiary: Tint::solid(0x444448),
             accent_text: Tint::solid(0x4f3400),
             approval: Tint::solid(0x4f3400),
             working: Tint::solid(0x084750),
             done: Tint::solid(0x16440e),
             idle: Tint::solid(0x444448),
+            error: Tint::solid(0x7a1a10),
+            diff_add: tint(0x3e8e2f, 0.10),
+            diff_remove: tint(0xc4473a, 0.10),
+            diff_add_text: Tint::solid(0x0a2a08),
+            diff_remove_text: Tint::solid(0x460c07),
+            subagent_card: tint(0xffffff, 0.20),
+            command: tint(0xffffff, 0.11),
+            kbd: tint(0x000000, 0.07),
             secondary_weight: FontWeight::MEDIUM,
             ..Theme::light_glass()
         }
@@ -248,6 +313,14 @@ impl Theme {
             highlight: solid(&[w, p, self.highlight]),
             row_pending: solid(&[w, p, self.row_pending]),
             row_pending_edge: solid(&[w, p, self.row_pending_edge]),
+            scrim: solid(&[w, p, self.scrim]),
+            code_inline: solid(&[w, p, self.code_inline]),
+            diff_add: solid(&[w, p, self.scrim, self.diff_add]),
+            diff_remove: solid(&[w, p, self.scrim, self.diff_remove]),
+            subagent_card: solid(&[w, p, self.subagent_card]),
+            bubble_queued: solid(&[w, p, self.bubble_queued]),
+            command: solid(&[w, p, self.row_pending, self.command]),
+            kbd: solid(&[w, p, self.row_pending, self.kbd]),
             ..self.clone()
         }
     }
@@ -381,8 +454,13 @@ pub fn install(cx: &mut App, theme: &Theme) {
         None,
         cx,
     );
+    mirror(UiTheme::global_mut(cx), theme);
+}
+
+/// What [`install`] sets in gpui-component's theme. `accent` keeps gpui-component's own: its menus hover on it (the text boxes'
+/// right-click menu), and the chat pane's Markdown sets it to `code_inline` only while it lays out (`chat::view`, Ruling T7-R2).
+fn mirror(t: &mut UiTheme, theme: &Theme) {
     let clear = Hsla::transparent_black();
-    let t = UiTheme::global_mut(cx);
     t.background = theme.window_tint.hsla();
     t.foreground = theme.text.hsla();
     t.border = theme.edge.hsla();
@@ -401,6 +479,10 @@ pub fn install(cx: &mut App, theme: &Theme) {
     t.input = theme.edge.hsla();
     t.ring = theme.text_secondary.hsla();
     t.caret = theme.text.hsla();
+    // The chat pane's Markdown (gpui-component's TextView): links in `link`, code in the mono font.
+    t.link = theme.accent_text.hsla();
+    t.mono_font_family = crate::terminal::FONT_FAMILY.into();
+    t.mono_font_size = gpui::px(12.5);
 }
 
 #[cfg(test)]
@@ -409,6 +491,19 @@ mod tests {
 
     fn t(rgb: u32, alpha: f32) -> Tint {
         Tint { rgb, alpha }
+    }
+
+    /// gpui-component's `accent` stays its own after `install`: its menus hover on it, and only the chat pane's Markdown sets it to
+    /// `code_inline`, while it lays out (Ruling T7-R2).
+    #[test]
+    fn install_leaves_accent_to_gpui_component() {
+        for (name, th) in palettes() {
+            let mut ui = UiTheme::default();
+            let accent = ui.accent;
+            mirror(&mut ui, &th);
+            assert_eq!(ui.accent, accent, "{name}");
+            assert_eq!(ui.link, th.accent_text.hsla(), "{name}");
+        }
     }
 
     #[test]
@@ -489,6 +584,26 @@ mod tests {
                 vec![w, th.panel, th.row_pending],
             ),
             ("[window_tint, panel, sheet]", vec![w, th.panel, th.sheet]),
+            // The chat pane. A user bubble is `panel_strong` and a request card `row_pending`, both above; the plan's Markdown sits on
+            // the panel, outside its card. Subagent rows and request-card buttons add no fill (their edge lights instead). Diff
+            // lines and inline code hold body text only: see [`text_only_stacks`].
+            ("[window_tint, panel, scrim]", vec![w, th.panel, th.scrim]),
+            (
+                "[window_tint, panel, subagent_card]",
+                vec![w, th.panel, th.subagent_card],
+            ),
+            (
+                "[window_tint, panel, bubble_queued]",
+                vec![w, th.panel, th.bubble_queued],
+            ),
+            (
+                "[window_tint, panel, row_pending, command]",
+                vec![w, th.panel, th.row_pending, th.command],
+            ),
+            (
+                "[window_tint, panel, row_pending, kbd]",
+                vec![w, th.panel, th.row_pending, th.kbd],
+            ),
         ];
         if let Some(fill) = th.sheet_row_fill() {
             stacks.push((
@@ -497,6 +612,51 @@ mod tests {
             ));
         }
         stacks
+    }
+
+    /// A text token, its full floor and its floor over white in `clear`, and the named stack it sits on.
+    type TextOn = (&'static str, Tint, f64, f64, &'static str, Vec<Tint>);
+
+    /// Surfaces that hold only the text named with them, so no other token is checked on them: a diff line's tone on its tint, and
+    /// inline code's text on its fill, plain or linked (gpui-component gives a linked code span both; Markdown sits on the panel,
+    /// and a user bubble holds plain text). Each with its full floor and its floor over white in `clear`: body text 4.5 and 3.5,
+    /// and a link `accent_text`'s own 3 and 2, as on the panel.
+    fn text_only_stacks(th: &Theme) -> [TextOn; 4] {
+        let (w, p, scrim) = (th.window_tint, th.panel, th.scrim);
+        [
+            (
+                "text",
+                th.text,
+                4.5,
+                3.5,
+                "[window_tint, panel, code_inline]",
+                vec![w, p, th.code_inline],
+            ),
+            (
+                "accent_text",
+                th.accent_text,
+                3.0,
+                2.0,
+                "[window_tint, panel, code_inline]",
+                vec![w, p, th.code_inline],
+            ),
+            (
+                "diff_add_text",
+                th.diff_add_text,
+                4.5,
+                3.5,
+                "[window_tint, panel, scrim, diff_add]",
+                vec![w, p, scrim, th.diff_add],
+            ),
+            (
+                "diff_remove_text",
+                th.diff_remove_text,
+                4.5,
+                3.5,
+                "[window_tint, panel, scrim, diff_remove]",
+                vec![w, p, scrim, th.diff_remove],
+            ),
+        ]
     }
 
     /// Spec 7. Each token has its full floor; `clear` has lower ones over `#ffffff` (the user traded some readability over a bright
@@ -514,31 +674,50 @@ mod tests {
                 ("working", th.working, 3.0, 2.0),
                 ("done", th.done, 3.0, 2.0),
                 ("idle", th.idle, 3.0, 2.0),
+                ("error", th.error, 3.0, 2.0),
             ];
-            for (stack_name, stack) in surface_stacks(&th) {
+            let holds = |token: &str,
+                         tint: Tint,
+                         full,
+                         over_white,
+                         stack_name: &str,
+                         stack: &[Tint]| {
                 for backdrop in BACKDROPS {
-                    let surface = composite(&stack, backdrop);
-                    for (token, tint, full, over_white) in tokens {
-                        let floor = if clear && backdrop == 0xffffff {
-                            over_white
-                        } else {
-                            full
-                        };
-                        let mut with_text = stack.clone();
-                        with_text.push(tint);
-                        let ratio = contrast(composite(&with_text, backdrop), surface);
-                        assert!(
-                            ratio >= floor,
-                            "{name}: {token} on {stack_name} over {backdrop:06x} is {ratio:.2}:1, needs {floor}"
-                        );
-                    }
+                    let floor = if clear && backdrop == 0xffffff {
+                        over_white
+                    } else {
+                        full
+                    };
+                    let with_text = [stack, &[tint]].concat();
+                    let surface = composite(stack, backdrop);
+                    let ratio = contrast(composite(&with_text, backdrop), surface);
+                    assert!(
+                        ratio >= floor,
+                        "{name}: {token} on {stack_name} over {backdrop:06x} is {ratio:.2}:1, needs {floor}"
+                    );
                 }
+            };
+            for (stack_name, stack) in surface_stacks(&th) {
+                for (token, tint, full, over_white) in tokens {
+                    holds(token, tint, full, over_white, stack_name, &stack);
+                }
+            }
+            // Diff lines and inline code.
+            for (token, tint, full, over_white, stack_name, stack) in text_only_stacks(&th) {
+                holds(token, tint, full, over_white, stack_name, &stack);
             }
             // The label of an accent button.
             assert_eq!(th.accent.alpha, 1.0, "{name}: accent is solid");
             assert_eq!(th.on_accent.alpha, 1.0, "{name}: on_accent is solid");
             let ratio = contrast(th.on_accent.rgb, th.accent.rgb);
             assert!(ratio >= 4.5, "{name}: on_accent on accent is {ratio:.2}:1");
+            // Allow's key hint: its letter on the pill over the solid accent.
+            let pill = composite(&[th.accent, th.accent_kbd], th.accent.rgb);
+            let ratio = contrast(th.on_accent.rgb, pill);
+            assert!(
+                ratio >= 4.5,
+                "{name}: on_accent on [accent, accent_kbd] is {ratio:.2}:1"
+            );
             // The find box over the terminal: the panel's solid form, under the input's text and the match count.
             let find = th.opaque().panel.rgb;
             for (token, tint) in [("text", th.text), ("text_secondary", th.text_secondary)] {
@@ -590,10 +769,14 @@ mod tests {
             ("dark glass", Theme::dark_glass()),
             ("light glass", Theme::light_glass()),
         ] {
-            for (stack_name, stack) in surface_stacks(&th) {
+            let text_only =
+                text_only_stacks(&th).map(|(_, _, _, _, stack_name, stack)| (stack_name, stack));
+            for (stack_name, stack) in surface_stacks(&th).into_iter().chain(text_only) {
                 let sum = alpha_sum(&stack);
                 assert!(sum <= 0.92 + 1e-6, "{name}: {stack_name} sums to {sum:.3}");
             }
+            // A queued message dims by its fill (Ruling M-R2).
+            assert!(th.bubble_queued.alpha < th.panel_strong.alpha, "{name}");
             // The terminal pane is the exception: it covers the backdrop, so the dim ANSI colors keep their contrast over a white wallpaper.
             let sum = alpha_sum(&[th.window_tint, th.terminal]);
             assert!(sum >= 1.0, "{name}: the terminal stack sums to {sum:.3}");
@@ -645,6 +828,14 @@ mod tests {
                 ("terminal", o.terminal),
                 ("row_pending", o.row_pending),
                 ("row_pending_edge", o.row_pending_edge),
+                ("scrim", o.scrim),
+                ("code_inline", o.code_inline),
+                ("diff_add", o.diff_add),
+                ("diff_remove", o.diff_remove),
+                ("subagent_card", o.subagent_card),
+                ("bubble_queued", o.bubble_queued),
+                ("command", o.command),
+                ("kbd", o.kbd),
                 ("text_secondary", o.text_secondary),
                 ("text_tertiary", o.text_tertiary),
             ] {

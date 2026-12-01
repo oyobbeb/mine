@@ -417,7 +417,7 @@ pub fn answer_buttons(
             })
             // The parent's click starts from its own mouse-down, so stopping this one keeps the row from selecting itself.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(cx.listener(move |ws, _, _, _| ws.answer(&session, request, allow)))
+            .on_click(cx.listener(move |ws, _, _, _| ws.answer(&session, request, allow, None)))
             .child(label);
         // Both have their own edge to light up, so neither adds a fill over the row or tab under it.
         glass::hover_edge(button, t.highlight)

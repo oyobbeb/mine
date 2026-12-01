@@ -5,6 +5,7 @@
 
 mod actions;
 mod appearance;
+mod chat;
 mod glass;
 mod launcher;
 mod model;

@@ -27,6 +27,9 @@ pub const fn pad(mockup: f32) -> Pixels {
 const PANEL_RADIUS: f32 = 20.;
 const SHEET_RADIUS: f32 = 28.;
 const ROW_RADIUS: f32 = 16.;
+const CARD_RADIUS: f32 = 18.;
+const BUBBLE_RADIUS: f32 = 18.;
+const BUBBLE_TAIL: f32 = 6.;
 /// What `rounded_full` uses. GPUI clamps a radius to half the shorter side, so it becomes height ÷ 2.
 const FULL_RADIUS: f32 = 9999.;
 
@@ -96,6 +99,46 @@ pub fn pending_row(theme: &Theme) -> Div {
         theme.row_pending_edge,
         ROW_RADIUS,
     )
+}
+
+/// A chat session's request card (Approval, Question, Plan): a [`pending_row`] at the card's radius 18.
+pub fn pending_card(theme: &Theme) -> Div {
+    lit(
+        theme,
+        Some(theme.row_pending),
+        theme.row_pending_edge,
+        CARD_RADIUS,
+    )
+}
+
+/// A user message's bubble: radius 18 with its tail corner, bottom right, at 6. It is `panel_strong` with the edge outline and the
+/// highlight line, as a selected row is (light `panel_strong` is barely brighter than the panel); a queued one dims to
+/// `bubble_queued` and its edge alone (Ruling M-R2).
+pub fn bubble(theme: &Theme, queued: bool) -> Div {
+    let shape = |d: Div, inset: f32| {
+        let (r, tail) = (px(BUBBLE_RADIUS - inset), px(BUBBLE_TAIL - inset));
+        d.rounded_tl(r).rounded_tr(r).rounded_bl(r).rounded_br(tail)
+    };
+    let fill = if queued {
+        theme.bubble_queued
+    } else {
+        theme.panel_strong
+    };
+    let surface = div()
+        .relative()
+        .bg(fill.hsla())
+        .border_1()
+        .border_color(theme.edge.hsla());
+    let surface = shape(surface, 0.);
+    if queued {
+        return surface;
+    }
+    let line = div()
+        .absolute()
+        .inset_0()
+        .border_t_1()
+        .border_color(theme.highlight.hsla());
+    surface.child(shape(line, 1.))
 }
 
 /// A capsule in a group of them (a tab, the round "+"): the active one is a strong [`capsule`]; the others are clear, with a clear
@@ -316,6 +359,21 @@ mod tests {
         assert_eq!(border(row(&light, false)), Some(Hsla::transparent_black()));
         // A mockup padding is measured from the outer edge; inside the laid-out 1 px edge it is 1 px less.
         assert_eq!(pad(14.), px(13.));
+        // The chat pane's request card and bubbles.
+        assert_eq!(fill(pending_card(&dark)), token(dark.row_pending));
+        assert_eq!(
+            border(pending_card(&dark)),
+            Some(dark.row_pending_edge.hsla())
+        );
+        assert_eq!(radius(pending_card(&dark)), px(18.));
+        assert_eq!(fill(bubble(&dark, false)), token(dark.panel_strong));
+        assert_eq!(fill(bubble(&dark, true)), token(dark.bubble_queued));
+        let mut tail = bubble(&light, false);
+        let corners = &tail.style().corner_radii;
+        assert_eq!(
+            (corners.top_left, corners.bottom_right),
+            (Some(px(18.).into()), Some(px(6.).into()))
+        );
     }
 
     /// The rings sit edge to edge from 1 px outside the surface (none inside it, none twice) and fade from half the shadow alpha. A
