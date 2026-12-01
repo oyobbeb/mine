@@ -13,6 +13,8 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::session::{PendingAsk, SessionState};
+
 /// One entry of a conversation. An adapter sends the same `id` again to change it in place.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Item {
@@ -222,6 +224,76 @@ impl Transcript {
     }
 }
 
+/// A chat session's state from its items, as the list shows it. Ended is the daemon's (no holder).
+///
+/// - Approval when a request is open. `waiting` is the oldest open request's text: "Allow <summary>?", its first question, or
+///   "Approve the plan?". `pending` is the oldest open Approval only, since Allow/Deny can't answer a question or a plan.
+/// - Working while a User item is queued (ruling P-R8), or [`mid_turn`]. A queued message's replay replaces its item in place,
+///   before the TurnEnd of the turn it was sent in, so the items show its own turn from its first block. The daemon also knows
+///   the moment before that.
+/// - Done when the last TurnEnd is newer than `viewed_ms`; else Idle.
+pub fn status(
+    items: &[Item],
+    viewed_ms: Option<u64>,
+) -> (SessionState, Option<String>, Option<PendingAsk>) {
+    let (mut waiting, mut pending) = (None, None);
+    for i in items {
+        let text = match &i.body {
+            Body::Approval {
+                request,
+                summary,
+                answer: None,
+                ..
+            } => {
+                pending.get_or_insert_with(|| PendingAsk {
+                    request: *request,
+                    summary: summary.clone(),
+                    since_ms: i.ms,
+                });
+                format!("Allow {summary}?")
+            }
+            Body::Question {
+                questions,
+                answer: None,
+                ..
+            } => questions
+                .first()
+                .map(|q| q.question.clone())
+                .unwrap_or_default(),
+            Body::Plan { answer: None, .. } => "Approve the plan?".into(),
+            _ => continue,
+        };
+        waiting.get_or_insert(text);
+    }
+    if waiting.is_some() {
+        return (SessionState::Approval, waiting, pending);
+    }
+    let queued = items
+        .iter()
+        .any(|i| matches!(i.body, Body::User { queued: true, .. }));
+    let state = if queued || mid_turn(items) {
+        SessionState::Working
+    } else {
+        match last_turn_end(items).map(|e| items[e].ms) {
+            Some(ms) if viewed_ms.is_none_or(|v| v < ms) => SessionState::Done,
+            _ => SessionState::Idle,
+        }
+    };
+    (state, None, None)
+}
+
+/// Anything but a Note follows the last TurnEnd: a turn has started and not ended.
+pub fn mid_turn(items: &[Item]) -> bool {
+    let after = &items[last_turn_end(items).map_or(0, |e| e + 1)..];
+    after.iter().any(|i| !matches!(i.body, Body::Note { .. }))
+}
+
+fn last_turn_end(items: &[Item]) -> Option<usize> {
+    items
+        .iter()
+        .rposition(|i| matches!(i.body, Body::TurnEnd { .. }))
+}
+
 /// One complete line of a chat child's stdout.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
@@ -290,6 +362,138 @@ mod tests {
 
     fn note(id: &str, ms: u64, text: &str) -> Item {
         item(id, ms, Body::Note { text: text.into() })
+    }
+
+    fn user(id: &str, queued: bool) -> Item {
+        let text = "hi".into();
+        item(
+            id,
+            1,
+            Body::User {
+                text,
+                images: 0,
+                queued,
+            },
+        )
+    }
+
+    fn turn_end(id: &str, ms: u64) -> Item {
+        let body = Body::TurnEnd {
+            error: None,
+            duration_ms: 1,
+            cost_usd: None,
+        };
+        item(id, ms, body)
+    }
+
+    fn approval(answer: Option<Answered>) -> Item {
+        let body = Body::Approval {
+            request: 3,
+            rid: "r1".into(),
+            tool: "Write".into(),
+            summary: "Write(out.txt)".into(),
+            input: json!({"file_path": "out.txt"}),
+            suggestions: None,
+            answer,
+        };
+        item("req:r1", 7, body)
+    }
+
+    fn question(answer: Option<Answered>) -> Item {
+        let ask = Ask {
+            question: "Red or blue?".into(),
+            header: "Color".into(),
+            options: vec!["Red".into(), "Blue".into()],
+            multi: false,
+        };
+        let body = Body::Question {
+            request: 5,
+            rid: "r2".into(),
+            input: json!({}),
+            questions: vec![ask],
+            answer,
+        };
+        item("req:r2", 8, body)
+    }
+
+    #[test]
+    fn status_from_items() {
+        use SessionState::*;
+        let state = |items: &[Item], viewed| status(items, viewed).0;
+        assert_eq!(status(&[], None), (Idle, None, None));
+        assert_eq!(state(&[user("u", false)], None), Working);
+        assert_eq!(state(&[turn_end("e", 50), user("u", false)], None), Working);
+        let done = [user("u", false), turn_end("e", 50)];
+        assert_eq!(status(&done, None), (Done, None, None));
+        assert_eq!(state(&done, Some(40)), Done);
+        assert_eq!(state(&done, Some(60)), Idle);
+        // A message sent during the turn is still to run (ruling P-R8), and so is a turn whose replay sits before the last TurnEnd.
+        let queued = [user("u", false), user("q", true), turn_end("e", 50)];
+        assert_eq!(state(&queued, Some(60)), Working);
+        let open = Body::Assistant {
+            text: String::new(),
+            done: false,
+        };
+        let next = [
+            user("u", false),
+            user("q", false),
+            turn_end("e", 50),
+            item("@9", 51, open),
+        ];
+        assert_eq!(state(&next, Some(60)), Working);
+        // A Note after the turn starts nothing.
+        let noted = [user("u", false), turn_end("e", 50), note("n", 51, "x")];
+        assert_eq!(state(&noted, Some(60)), Idle);
+
+        let pending = PendingAsk {
+            request: 3,
+            summary: "Write(out.txt)".into(),
+            since_ms: 7,
+        };
+        assert_eq!(
+            status(&[user("u", false), approval(None)], None),
+            (
+                Approval,
+                Some("Allow Write(out.txt)?".into()),
+                Some(pending.clone())
+            )
+        );
+        assert_eq!(
+            status(&[user("u", false), question(None)], None),
+            (Approval, Some("Red or blue?".into()), None)
+        );
+        let plan = Body::Plan {
+            request: 6,
+            rid: "r3".into(),
+            input: json!({}),
+            plan: "1. add bye".into(),
+            answer: None,
+        };
+        assert_eq!(
+            status(&[user("u", false), item("req:r3", 9, plan)], None),
+            (Approval, Some("Approve the plan?".into()), None)
+        );
+        // The waiting text is the oldest open request's; pending is the oldest open Approval, since Allow/Deny can't answer a question.
+        assert_eq!(
+            status(&[question(None), approval(None)], None),
+            (Approval, Some("Red or blue?".into()), Some(pending))
+        );
+        let blue = Answered::Answers(vec!["Blue".into()]);
+        for closed in [
+            [
+                approval(Some(Answered::Allowed)),
+                question(Some(Answered::Cancelled)),
+            ],
+            [approval(Some(Answered::Cancelled)), question(Some(blue))],
+        ] {
+            let items = [
+                vec![user("u", false)],
+                closed.to_vec(),
+                vec![turn_end("e", 50)],
+            ]
+            .concat();
+            assert_eq!(status(&items, None), (Done, None, None));
+        }
     }
 
     #[test]

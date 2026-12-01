@@ -308,6 +308,10 @@ pub fn profile<'a>(
     Ok(Some(profile))
 }
 
+/// A Claude chat session's command line (B§5.4), before its optional flags.
+const CHAT_LINE: &str = "claude -p --input-format stream-json --output-format stream-json --verbose --include-partial-messages \
+    --permission-prompt-tool stdio --forward-subagent-text --replay-user-messages";
+
 /// Builds the launch command for each session kind. State hooks are injected into claude and codex, and a profile with its own
 /// home gets `CLAUDE_CONFIG_DIR` or `CODEX_HOME`. Fails for an unknown or mismatched profile ([`profile`]).
 ///
@@ -329,6 +333,20 @@ pub fn launch(
     let mut argv = Vec::new();
     match meta.kind {
         Kind::Shell => argv.extend([login_shell(), "-l".to_string()]),
+        // Status comes from the stream (B§5.3), so a chat carries no mine hooks.
+        Kind::Claude if meta.view == View::Chat => {
+            argv.extend(CHAT_LINE.split(' ').map(String::from));
+            for (flag, value) in [
+                ("--permission-mode", &meta.mode),
+                ("--model", &meta.model),
+                ("--effort", &meta.effort),
+                ("--resume", &meta.resume_id),
+            ] {
+                if let Some(value) = value {
+                    argv.extend([flag.to_string(), value.clone()]);
+                }
+            }
+        }
         Kind::Claude => {
             let c = json!({"type": "command", "command": command});
             let h = json!({"hooks": [c]});
@@ -678,6 +696,40 @@ mod tests {
         assert!(has_pair(&l.argv, "--resume", "s1"));
         let plain = run(&meta(Kind::Claude, Some("claude-a")));
         assert_eq!(plain.argv.len(), 3);
+    }
+
+    fn chat_meta(account: &str) -> Meta {
+        let mut m = meta(Kind::Claude, Some(account));
+        m.view = View::Chat;
+        m
+    }
+
+    #[test]
+    fn chat_launch_is_the_stream_json_line() {
+        let base = "claude -p --input-format stream-json --output-format stream-json --verbose \
+            --include-partial-messages --permission-prompt-tool stdio --forward-subagent-text --replay-user-messages";
+        assert_eq!(
+            run(&chat_meta("claude-a")).argv,
+            base.split_whitespace().collect::<Vec<_>>()
+        );
+        let mut m = chat_meta("claude-a");
+        m.mode = Some("plan".into());
+        m.model = Some("opus".into());
+        m.effort = Some("high".into());
+        m.resume_id = Some("s1".into());
+        let full = format!("{base} --permission-mode plan --model opus --effort high --resume s1");
+        let argv = run(&m).argv;
+        assert_eq!(argv, full.split_whitespace().collect::<Vec<_>>());
+        // Status comes from the stream: no mine hooks.
+        assert!(!argv.iter().any(|a| a == "--settings"));
+    }
+
+    #[test]
+    fn chat_launch_keeps_the_profile_env() {
+        let l = run(&chat_meta("team"));
+        assert_eq!(env_of(&l, "CLAUDE_CONFIG_DIR"), Some("/s/profiles/team"));
+        assert_eq!(session_env(&l), Some("k1-rust"));
+        assert_eq!(l.cwd, PathBuf::from("/work/mine"));
     }
 
     #[test]

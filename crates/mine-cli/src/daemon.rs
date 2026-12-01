@@ -3,6 +3,9 @@
 //! - For each holder process (`mine hold`) there is one connection with one read task and one write task. Output is
 //!   fed to the session's `Screen` and sent to the clients viewing that session. The daemon sends the answers to terminal
 //!   queries from the inner app back to the holder process (it answers even if no client is attached).
+//! - A Claude chat session's holder runs `claude -p` over pipes and keeps its stdout in `raw.jsonl`. The daemon turns that
+//!   stdout into items ([`Chat`]), sends viewers `Transcript`, `Item` and `ItemDelta` instead of a screen, writes `Send` and the
+//!   controls to its stdin, and takes the session's state from the items (`chat::status`) instead of hooks.
 //! - Each client has one read task and one write task. Messages to send queue up to `QUEUE_CAP`, and the client is dropped if it overflows.
 //! - A client that sent `List` receives `Sessions` whenever the list changes after that. `List`, `New` and `Kill` are
 //!   answered directly to the requesting client with `Sessions` (or `Error`). This keeps a non-subscribed headless connection from
@@ -42,7 +45,10 @@ use tokio::sync::{Mutex, mpsc, oneshot};
 use tokio::task::AbortHandle;
 use tokio::time::timeout;
 
+use crate::chat::{self, Chat};
 use crate::hold;
+use mine_core::chat::claude::Control;
+use mine_core::chat::{Content, Priority, store};
 use mine_core::conn::restart_hint;
 use mine_core::hooks::{self, Event, EventKind, now_ms};
 use mine_core::paths::{State, check_sock_path, ensure_dir};
@@ -129,7 +135,8 @@ struct Daemon {
     /// When the daemon started (Unix milliseconds), for the hello reply.
     started_ms: u64,
     sessions: BTreeMap<String, Sess>,
-    /// Session ids for which `New` is starting a holder process. Keeps the same name from being created twice at once.
+    /// Session ids for which `New` is starting a holder process. Keeps the same name from being created twice at once. A chat
+    /// `restore` left out also stays here for the daemon's run, so `New` can't reuse its name.
     starting: HashSet<String>,
     /// Sessions closed with `Kill` whose holder process connection hasn't ended yet. Until it ends, `New` with the same id is not accepted.
     closing: HashMap<String, Closing>,
@@ -167,6 +174,8 @@ struct Sess {
     asking: bool,
     /// The permission request held for an answer from a client.
     pending: Option<Pending>,
+    /// A chat session's conversation. `None` for a terminal session, whose `screen` is used instead.
+    chat: Option<Chat>,
 }
 
 /// A held permission request, and where its decision goes: the `Ask` connection waiting in [`ask`]. Dropping `reply` passes it.
@@ -238,6 +247,9 @@ struct Link {
     reader: BufReader<OwnedReadHalf>,
     writer: OwnedWriteHalf,
     ring: Vec<u8>,
+    /// `Hello.total`: where the ring ends, in the raw file's offsets in pipe mode. That is the length of `raw.jsonl` unless a raw
+    /// write failed; after one the file stops and `total` goes on counting.
+    total: u64,
 }
 
 /// What starting a holder process needs, copied out of the daemon so the start runs outside the lock.
@@ -364,13 +376,25 @@ async fn restore(shared: &Shared) {
         if meta.closed {
             continue;
         }
-        let link = connect_holder(&state.hold_sock(&meta.id)).await;
-        let mut d = shared.lock().await;
         let id = meta.id.clone();
+        // Like an unreadable meta.json, a chat whose transcript can't be read is left as it is for a later start: rebuilt from
+        // raw.jsonl, its answered requests would be recorded open again, over their answers.
+        let chat = (meta.view == View::Chat).then(|| Chat::load(&dir, effort_locked()));
+        let chat = match chat.transpose() {
+            Ok(chat) => chat,
+            Err(e) => {
+                eprintln!("Leaving {id} out until its transcript can be read: {e:#}");
+                // Holds its name: a `New` under it would clear this chat's files and overwrite its meta.json.
+                shared.lock().await.starting.insert(id);
+                continue;
+            }
+        };
+        let link = connect_holder(&state.hold_sock(&id)).await;
+        let mut d = shared.lock().await;
         match link {
             Ok(Some(link)) => {
-                d.sessions
-                    .insert(id.clone(), Sess::new(meta, read_viewed(&dir)));
+                let s = Sess::new(meta, read_viewed(&dir), chat);
+                d.sessions.insert(id.clone(), s);
                 install(&mut d, shared, &id, link, false);
             }
             Ok(None) if meta.kind == Kind::Shell => {
@@ -381,13 +405,14 @@ async fn restore(shared: &Shared) {
                 }
             }
             Ok(None) => {
-                d.sessions
-                    .insert(id.clone(), Sess::new(meta, read_viewed(&dir)));
+                let s = Sess::new(meta, read_viewed(&dir), chat);
+                d.sessions.insert(id.clone(), s);
+                d.chat_ended(&id);
                 d.refresh(&id);
             }
             Err(e) => {
-                d.sessions
-                    .insert(id.clone(), Sess::new(meta, read_viewed(&dir)));
+                let s = Sess::new(meta, read_viewed(&dir), chat);
+                d.sessions.insert(id.clone(), s);
                 d.unlink(&id, &format!("{e:#}"));
             }
         }
@@ -406,6 +431,16 @@ fn with_infos(
     }
     let infos = profiles::infos(&profiles, state, Some(user_home));
     (profiles, infos)
+}
+
+/// An environment effort beats any `--effort` or setting, so a chat's effort picker is locked.
+fn effort_locked() -> bool {
+    std::env::var_os("CLAUDE_CODE_EFFORT_LEVEL").is_some_and(|v| !v.is_empty())
+}
+
+/// The error for a chat whose holder connection is gone and may come back.
+fn reconnecting(name: &str) -> String {
+    format!("Couldn't reach {name}: it's reconnecting. Open it to try again.")
 }
 
 fn read_viewed(dir: &Path) -> Option<u64> {
@@ -561,13 +596,28 @@ async fn handle(shared: &Shared, client: u64, msg: ToDaemon) -> bool {
             .lock()
             .await
             .presence(client, visible, last_input_ms, Some(viewing)),
-        // A chat session's controls. Nothing handles them yet.
-        ToDaemon::Send { .. }
-        | ToDaemon::Interrupt { .. }
-        | ToDaemon::SetModel { .. }
-        | ToDaemon::SetEffort { .. }
-        | ToDaemon::SetPermissionMode { .. }
-        | ToDaemon::OpenInTerminal { .. } => {}
+        ToDaemon::Send {
+            id,
+            content,
+            priority,
+        } => shared
+            .lock()
+            .await
+            .send_chat(client, &id, content, priority),
+        ToDaemon::Interrupt { id } => shared.lock().await.control(client, &id, Control::Interrupt),
+        ToDaemon::SetModel { id, model } => {
+            let control = Control::SetModel(model);
+            shared.lock().await.control(client, &id, control)
+        }
+        ToDaemon::SetEffort { id, effort } => {
+            let control = Control::SetEffort(effort);
+            shared.lock().await.control(client, &id, control)
+        }
+        ToDaemon::SetPermissionMode { id, mode } => {
+            let control = Control::SetMode(mode);
+            shared.lock().await.control(client, &id, control)
+        }
+        ToDaemon::OpenInTerminal { .. } => {}
     }
     shared.lock().await.clients.contains_key(&client)
 }
@@ -626,6 +676,11 @@ async fn create(shared: &Shared, spec: NewSession) -> Result<()> {
         Kind::Shell => Restore::None,
         Kind::Claude | Kind::Codex => Restore::Resume,
     };
+    // Only Claude has a chat view so far (ruling T3-R1).
+    let view = match spec.kind {
+        Kind::Claude => spec.view,
+        Kind::Codex | Kind::Shell => View::Terminal,
+    };
     let meta = Meta {
         id: id.clone(),
         project,
@@ -637,7 +692,7 @@ async fn create(shared: &Shared, spec: NewSession) -> Result<()> {
         created_ms: now_ms(),
         resume_id: None,
         closed: false,
-        view: spec.view,
+        view,
         effort: None,
         mode: None,
     };
@@ -646,20 +701,29 @@ async fn create(shared: &Shared, spec: NewSession) -> Result<()> {
     let started = async {
         project::register(&start.state, &meta.project)?;
         ensure_dir(&dir)?;
+        // A chat closed earlier under the same name left its conversation here; this one starts empty (ruling P-R3).
+        if meta.view == View::Chat {
+            for file in [store::RAW_FILE, store::TRANSCRIPT_FILE] {
+                remove_if_there(&dir.join(file))?;
+            }
+        }
         meta.save(&dir)?;
         start_holder(&start, &meta).await
     }
     .await;
     let mut d = shared.lock().await;
     d.starting.remove(&id);
+    // It starts empty (ruling P-R3).
+    let chat = (meta.view == View::Chat).then(|| Chat::new(effort_locked()));
     match started {
         Ok(Started::Linked(link)) => {
-            d.sessions.insert(id.clone(), Sess::new(meta, None));
+            d.sessions.insert(id.clone(), Sess::new(meta, None, chat));
             install(&mut d, shared, &id, link, true);
             Ok(())
         }
         Ok(Started::Ended) if meta.kind != Kind::Shell => {
-            d.sessions.insert(id.clone(), Sess::new(meta, None));
+            d.sessions.insert(id.clone(), Sess::new(meta, None, chat));
+            d.chat_ended(&id);
             d.refresh(&id);
             Ok(())
         }
@@ -736,7 +800,10 @@ async fn attach(shared: &Shared, client: u64, id: &str, size: (u16, u16)) {
             Ok(Started::Linked(link)) if exists => install(&mut d, shared, id, link, true),
             // The session was closed while restarting. End the new holder process too.
             Ok(Started::Linked(link)) => kill_link(link),
-            Ok(Started::Ended) => d.refresh(id),
+            Ok(Started::Ended) => {
+                d.chat_ended(id);
+                d.refresh(id);
+            }
             Err(e) => {
                 let message = format!("Couldn't restart the session: {e:#}");
                 eprintln!("{id}: {message}");
@@ -787,15 +854,7 @@ async fn start_holder(start: &Start, meta: &Meta) -> Result<Started> {
     ensure_dir(&state.run_dir())?;
     ensure_dir(&state.log_dir())?;
     let exit = dir.join(EXIT_FILE);
-    match fs::remove_file(&exit) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!("Couldn't remove the previous exit file: {}", exit.display())
-            });
-        }
-    }
+    remove_if_there(&exit)?;
     let log_path = state.log_dir().join(format!("hold-{}.log", meta.id));
     let log = File::create(&log_path)
         .with_context(|| format!("Couldn't open the log file: {}", log_path.display()))?;
@@ -811,13 +870,18 @@ async fn start_holder(start: &Start, meta: &Meta) -> Result<Started> {
         .arg("--exit")
         .arg(&exit)
         .arg("--cwd")
-        .arg(&launch.cwd)
-        .args([
+        .arg(&launch.cwd);
+    // A chat child talks stream-json over pipes, and its stdout is kept in raw.jsonl. It has no terminal.
+    if meta.view == View::Chat {
+        cmd.args(["--pipe", "--raw"]).arg(dir.join(store::RAW_FILE));
+    } else {
+        cmd.args([
             "--env",
             "TERM=xterm-256color",
             "--env",
             "COLORTERM=truecolor",
         ]);
+    }
     for (key, value) in &launch.env {
         cmd.arg("--env").arg(format!("{key}={value}"));
     }
@@ -863,6 +927,21 @@ async fn start_holder(start: &Start, meta: &Meta) -> Result<Started> {
     }
 }
 
+fn save_meta(meta: &Meta, dir: &Path) {
+    if let Err(e) = meta.save(dir) {
+        eprintln!("{e:#}");
+    }
+}
+
+fn remove_if_there(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("Couldn't remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Reaps the started holder process when it ends. If the daemon ends first, init reaps it.
 fn reap(mut child: tokio::process::Child) {
     tokio::spawn(async move {
@@ -894,13 +973,13 @@ async fn connect_holder(sock: &Path) -> Result<Option<Link>> {
     };
     let (read, writer) = stream.into_split();
     let mut reader = BufReader::with_capacity(HOLD_READ_BUF, read);
-    match timeout(LINK_WAIT, recv::<_, HoldOut>(&mut reader)).await?? {
-        Some(HoldOut::Hello { version, .. }) if version == HOLD_VERSION => {}
+    let total = match timeout(LINK_WAIT, recv::<_, HoldOut>(&mut reader)).await?? {
+        Some(HoldOut::Hello { version, total, .. }) if version == HOLD_VERSION => total,
         Some(HoldOut::Hello { version, .. }) => {
             bail!("Holder process version mismatch (holder {version}, daemon {HOLD_VERSION})")
         }
         other => bail!("The holder process didn't send Hello: {other:?}"),
-    }
+    };
     let ring = match timeout(LINK_WAIT, recv::<_, HoldOut>(&mut reader)).await?? {
         Some(HoldOut::Output { data }) => data,
         other => bail!("The holder process didn't send the output buffer: {other:?}"),
@@ -909,6 +988,7 @@ async fn connect_holder(sock: &Path) -> Result<Option<Link>> {
         reader,
         writer,
         ring,
+        total,
     }))
 }
 
@@ -916,9 +996,12 @@ async fn connect_holder(sock: &Path) -> Result<Option<Link>> {
 ///
 /// `fresh` is a holder process just started. The PTY starts at 80x24, and no one has yet answered the queries in the buffer, so
 /// answers are sent. When reattaching (daemon restart, etc.), the queries were already answered, so the answers are discarded and the PTY size is fitted to the screen.
+///
+/// A chat session has no screen: its items catch up from `raw.jsonl` up to `Hello.total`, and the ring isn't used.
 fn install(d: &mut Daemon, shared: &Shared, id: &str, link: Link, fresh: bool) {
     let link_id = d.next_id();
     let colors = d.colors;
+    let dir = d.state.session_dir(id);
     let Some(s) = d.sessions.get_mut(id) else {
         return;
     };
@@ -926,44 +1009,46 @@ fn install(d: &mut Daemon, shared: &Shared, id: &str, link: Link, fresh: bool) {
         reader,
         writer,
         ring,
+        total,
     } = link;
-    let tx = spawn_hold_writer(writer);
-    if fresh {
-        s.size = INITIAL_SIZE;
-    } else {
-        let (cols, rows) = s.size;
-        let _ = tx.send(HoldIn::Resize { cols, rows });
-    }
-    s.screen = Screen::new(s.size.0, s.size.1);
-    if let Some((fg, bg)) = colors {
-        s.screen.set_default_colors(fg, bg);
-    }
-    s.screen.feed(&ring);
     s.unlinked = false;
     s.hold = Some(Hold {
         link: link_id,
-        tx,
+        tx: spawn_hold_writer(writer),
         since: Instant::now(),
     });
-    if fresh {
-        s.answer_queries();
+    s.catch_up(&dir, Some(total));
+    // The screen or conversation was rebuilt, so the clients that were viewing get it again.
+    let rebuilt = if let Some(transcript) = s.transcript(id) {
+        transcript
     } else {
-        s.screen.take_replies();
-    }
-    if let Some(deadline) = s.start_sync_timer() {
-        spawn_sync_timer(Arc::clone(shared), id.to_string(), deadline);
-    }
-    let data = s.screen.snapshot();
-    spawn_hold_reader(Arc::clone(shared), id.to_string(), link_id, reader);
-    d.refresh(id);
-    // The screen was rebuilt, so send a snapshot again to the clients that were viewing.
-    d.send_viewers(
-        id,
+        if fresh {
+            s.size = INITIAL_SIZE;
+        } else {
+            let (cols, rows) = s.size;
+            s.send_hold(HoldIn::Resize { cols, rows });
+        }
+        s.screen = Screen::new(s.size.0, s.size.1);
+        if let Some((fg, bg)) = colors {
+            s.screen.set_default_colors(fg, bg);
+        }
+        s.screen.feed(&ring);
+        if fresh {
+            s.answer_queries();
+        } else {
+            s.screen.take_replies();
+        }
+        if let Some(deadline) = s.start_sync_timer() {
+            spawn_sync_timer(Arc::clone(shared), id.to_string(), deadline);
+        }
         FromDaemon::Snapshot {
             id: id.to_string(),
-            data,
-        },
-    );
+            data: s.screen.snapshot(),
+        }
+    };
+    spawn_hold_reader(Arc::clone(shared), id.to_string(), link_id, reader);
+    d.refresh(id);
+    d.send_viewers(id, rebuilt);
 }
 
 fn spawn_hold_writer(mut writer: OwnedWriteHalf) -> mpsc::UnboundedSender<HoldIn> {
@@ -1163,8 +1248,10 @@ fn applescript_str(text: &str) -> String {
 }
 
 impl Sess {
-    fn new(meta: Meta, viewed_ms: Option<u64>) -> Sess {
+    /// A session from its meta, with its conversation if it's a chat session.
+    fn new(meta: Meta, viewed_ms: Option<u64>, chat: Option<Chat>) -> Sess {
         Sess {
+            chat,
             meta,
             screen: Screen::new(INITIAL_SIZE.0, INITIAL_SIZE.1),
             size: INITIAL_SIZE,
@@ -1189,7 +1276,24 @@ impl Sess {
             waiting: self.waiting.clone(),
             alive: self.hold.is_some() || self.unlinked,
             pending: self.pending.as_ref().map(|p| p.info.clone()),
-            chat: None,
+            chat: self.chat.as_ref().map(Chat::info),
+        }
+    }
+
+    /// A chat session's conversation as `Attach` sends it. `None` for a terminal session.
+    fn transcript(&self, id: &str) -> Option<FromDaemon> {
+        Some(FromDaemon::Transcript {
+            id: id.to_string(),
+            items: self.chat.as_ref()?.transcript.items().to_vec(),
+        })
+    }
+
+    /// Reads what a chat child wrote to `raw.jsonl` while no daemon read it, up to `upto` ([`Chat::catch_up`]).
+    fn catch_up(&mut self, dir: &Path, upto: Option<u64>) {
+        if let Some(chat) = &mut self.chat
+            && chat.catch_up(dir, upto, &mut self.meta).1
+        {
+            save_meta(&self.meta, dir);
         }
     }
 
@@ -1452,6 +1556,7 @@ impl Daemon {
 
     /// Rereads the event log and computes the state. If a present client views it, records it as seen now.
     /// Only events after the creation time are looked at, so a session recreated with the same id doesn't inherit the previous session's events.
+    /// A chat session's state comes from its items instead (`chat::status`), and its resume id from its meta.
     fn refresh(&mut self, id: &str) {
         let watched = self.watched(id);
         let viewed = self.visible_viewers(id).next().is_some();
@@ -1470,15 +1575,23 @@ impl Daemon {
                 eprintln!("Couldn't save the last-seen time: {id} ({e})");
             }
         }
-        let events: Vec<Event> = hooks::read_all(&dir)
-            .unwrap_or_else(|e| {
-                eprintln!("{e:#}");
-                Vec::new()
-            })
-            .into_iter()
-            .filter(|ev| ev.ms >= s.meta.created_ms)
-            .collect();
-        let (mut state, mut waiting, resume_id) = hooks::fold(&events, s.viewed_ms);
+        let (mut state, mut waiting, resume_id) = match &s.chat {
+            Some(chat) => {
+                let (state, waiting, _) = chat.status(s.viewed_ms);
+                (state, waiting, None)
+            }
+            None => {
+                let events: Vec<Event> = hooks::read_all(&dir)
+                    .unwrap_or_else(|e| {
+                        eprintln!("{e:#}");
+                        Vec::new()
+                    })
+                    .into_iter()
+                    .filter(|ev| ev.ms >= s.meta.created_ms)
+                    .collect();
+                hooks::fold(&events, s.viewed_ms)
+            }
+        };
         // A shell session decides Working from output instead of hooks (`active` exists only for shell sessions). If the hook log decided a
         // state other than Idle, follow that.
         if s.active.is_some() && state == SessionState::Idle {
@@ -1651,7 +1764,8 @@ impl Daemon {
         true
     }
 
-    /// Makes the client a session subscriber, fits the size, and sends a snapshot.
+    /// Makes the client a session subscriber, fits the size, and sends a snapshot. A chat session sends its `Transcript` and has
+    /// no size.
     fn attach(&mut self, client: u64, id: &str, size: (u16, u16)) {
         if !self.clients.contains_key(&client) {
             return;
@@ -1660,8 +1774,13 @@ impl Daemon {
             let message = format!("No such session: {id}");
             return self.send(client, FromDaemon::Error { message });
         };
-        s.resize(size);
-        let data = s.screen.snapshot();
+        let view = s.transcript(id).unwrap_or_else(|| {
+            s.resize(size);
+            FromDaemon::Snapshot {
+                id: id.to_string(),
+                data: s.screen.snapshot(),
+            }
+        });
         if let Some(c) = self.clients.get_mut(&client) {
             c.attached = Some(id.to_string());
             c.size = Some(size);
@@ -1669,13 +1788,7 @@ impl Daemon {
                 c.last_input_ms = now_ms();
             }
         }
-        self.send(
-            client,
-            FromDaemon::Snapshot {
-                id: id.to_string(),
-                data,
-            },
-        );
+        self.send(client, view);
         self.refresh(id);
         self.publish();
     }
@@ -1702,7 +1815,8 @@ impl Daemon {
         let Some(s) = self.sessions.get_mut(id) else {
             return;
         };
-        if s.hold.is_none() {
+        // A chat child's stdin takes stream-json only: `Send` and the controls.
+        if s.hold.is_none() || s.chat.is_some() {
             return;
         }
         // Typing into the session lets a held request go to Claude's own prompt, before the keys reach it.
@@ -1748,14 +1862,82 @@ impl Daemon {
         }
     }
 
-    /// `Resize`: remembers this client's size and fits the session size.
+    /// `Resize`: remembers this client's size and fits the session size. A chat session has no size.
     fn resize(&mut self, client: u64, id: &str, size: (u16, u16)) {
         let Some(c) = self.clients.get_mut(&client) else {
             return;
         };
         c.size = Some(size);
-        if let Some(s) = self.sessions.get_mut(id) {
+        if let Some(s) = self.sessions.get_mut(id)
+            && s.chat.is_none()
+        {
             s.resize(size);
+        }
+    }
+
+    /// `Send`: writes the user's message to a chat child's stdin, and shows it queued until its replay takes it in.
+    fn send_chat(
+        &mut self,
+        client: u64,
+        id: &str,
+        content: Vec<Content>,
+        priority: Option<Priority>,
+    ) {
+        let dir = self.state.session_dir(id);
+        let (chat, hold) = match self.live_chat(id) {
+            Ok(live) => live,
+            Err(message) => return self.send(client, FromDaemon::Error { message }),
+        };
+        let (data, item) = match chat.send(&dir, content, priority) {
+            Ok(sent) => sent,
+            Err(e) => {
+                let message = format!("{e:#}");
+                return self.send(client, FromDaemon::Error { message });
+            }
+        };
+        let _ = hold.tx.send(HoldIn::Input { data });
+        let id = id.to_string();
+        self.send_viewers(
+            &id,
+            FromDaemon::Item {
+                id: id.clone(),
+                item,
+            },
+        );
+        self.refresh(&id);
+        self.publish();
+    }
+
+    /// `Interrupt`, `SetModel`, `SetEffort` and `SetPermissionMode`: a control request to a chat child's stdin. Its answer
+    /// lands in meta when it arrives (`on_output`).
+    fn control(&mut self, client: u64, id: &str, control: Control) {
+        let (chat, hold) = match self.live_chat(id) {
+            Ok(live) => live,
+            Err(message) => return self.send(client, FromDaemon::Error { message }),
+        };
+        if matches!(control, Control::SetEffort(_)) && chat.info().effort_locked {
+            let message = "Effort is set by CLAUDE_CODE_EFFORT_LEVEL.".into();
+            return self.send(client, FromDaemon::Error { message });
+        }
+        let data = chat.control(control);
+        let _ = hold.tx.send(HoldIn::Input { data });
+    }
+
+    /// The conversation and holder connection of chat session `id`, whose child runs, or the error for the client.
+    fn live_chat(&mut self, id: &str) -> Result<(&mut Chat, &Hold), String> {
+        match self.sessions.get_mut(id) {
+            Some(Sess {
+                chat: Some(chat),
+                hold: Some(hold),
+                ..
+            }) => Ok((chat, hold)),
+            // A line written now would go nowhere, and a queued message would stay queued.
+            Some(s) if s.chat.is_some() && s.unlinked => Err(reconnecting(&s.meta.name)),
+            Some(s) if s.chat.is_some() => Err(format!(
+                "Couldn't reach {}: it isn't running. Open it to start it again.",
+                s.meta.name
+            )),
+            _ => Err(format!("No such chat session: {id}")),
         }
     }
 
@@ -1805,9 +1987,41 @@ impl Daemon {
 
     /// Holder process output. Feeds it to the screen, answers queries, and sends it to viewing clients.
     /// If a synchronized-update time limit task must be started anew, returns its deadline.
+    ///
+    /// A chat session's output becomes item changes instead ([`Chat::feed`]), sent as `Item` and `ItemDelta`. The list is
+    /// recomputed when an item or the meta changed, not for every delta.
     fn on_output(&mut self, id: &str, link: u64, data: Vec<u8>) -> Option<Instant> {
+        let dir = self.state.session_dir(id);
         let s = self.sessions.get_mut(id)?;
         if s.hold.as_ref()?.link != link {
+            return None;
+        }
+        if let Some(chat) = &mut s.chat {
+            let (events, changed) = chat.feed(&dir, &data, &mut s.meta);
+            // ponytail: `changed` covers the chat info too, so an info-only change (a start's first init, new commands) saves an
+            // unchanged meta as well. An init that changes nothing saves nothing.
+            if changed {
+                save_meta(&s.meta, &dir);
+            }
+            let items = events.iter().any(|e| matches!(e, chat::Event::Item(_)));
+            for event in events {
+                let session = id.to_string();
+                let msg = match event {
+                    chat::Event::Item(item) => FromDaemon::Item { id: session, item },
+                    chat::Event::Delta { item_id, text } => FromDaemon::ItemDelta {
+                        id: session,
+                        item_id,
+                        text,
+                    },
+                };
+                self.send_viewers(id, msg);
+            }
+            if items {
+                self.refresh(id);
+            }
+            if items || changed {
+                self.publish();
+            }
             return None;
         }
         s.screen.feed(&data);
@@ -1883,8 +2097,31 @@ impl Daemon {
             }
             self.detach_all(id);
         } else {
+            self.chat_ended(id);
             self.refresh(id);
         }
         self.publish();
+    }
+
+    /// A chat session's child is gone: reads what it wrote last, then settles its turn ([`Chat::settle`], ruling T4-R2). Viewers
+    /// get the conversation again if that changed it.
+    fn chat_ended(&mut self, id: &str) {
+        let dir = self.state.session_dir(id);
+        let Some(s) = self.sessions.get_mut(id) else {
+            return;
+        };
+        let Some(chat) = &mut s.chat else {
+            return;
+        };
+        let (mut events, changed) = chat.catch_up(&dir, None, &mut s.meta);
+        if changed {
+            save_meta(&s.meta, &dir);
+        }
+        events.extend(chat.settle(&dir));
+        if !events.is_empty()
+            && let Some(transcript) = s.transcript(id)
+        {
+            self.send_viewers(id, transcript);
+        }
     }
 }

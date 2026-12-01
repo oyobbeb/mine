@@ -1,0 +1,60 @@
+#!/bin/sh
+# A stand-in for `claude` in the daemon's chat tests: it replays a recorded stream-json fixture.
+#
+# - The fixture is $MINE_FAKE_FIXTURES/<name>.jsonl, where <name> is the session's name (the end of $MINE_SESSION).
+# - It appends its argv as one line to $MINE_FAKE_LOG/<name>.argv, and every stdin line it reads to $MINE_FAKE_LOG/<name>.stdin.
+#   Its pid goes to $MINE_FAKE_LOG/<name>.pid, so a test can end it as if claude had exited.
+# - It prints the fixture's lines in order. `#wait` reads one stdin line, `#sleep <s>` sleeps, and other `#` lines are skipped.
+# - A replayed user line (`"isReplay":true`) takes the uuid of the oldest stdin user line not replayed yet, as the real CLI's
+#   echo of that line would (ruling P-R2).
+# - A stdin control_request is answered at once with success, unless the fixture holds the CLI's own control_response for its
+#   request id: then that recorded line is the answer.
+# - After the fixture it reads stdin until EOF. Without -p (a terminal session) it only logs argv and runs cat.
+
+name=${MINE_SESSION##*-}
+log=$MINE_FAKE_LOG/$name
+printf '%s\n' "$*" >>"$log.argv"
+echo $$ >"$log.pid"
+case " $* " in
+*" -p "*) ;;
+*) exec cat ;;
+esac
+fixture=$MINE_FAKE_FIXTURES/$name.jsonl
+# The uuids of stdin user lines not replayed yet, oldest first.
+uuids=
+
+# Reads one stdin line (fd 3) and acts on it. Fails at EOF.
+take() {
+	IFS= read -r in <&3 || return 1
+	printf '%s\n' "$in" >>"$log.stdin"
+	case $in in
+	*'"type":"user"'*)
+		uuids="$uuids $(printf '%s\n' "$in" | sed -n 's/.*"uuid":"\([^"]*\)".*/\1/p')"
+		;;
+	*'"type":"control_request"'*)
+		rid=$(printf '%s\n' "$in" | sed -n 's/.*"request_id":"\([^"]*\)".*/\1/p')
+		grep '"type":"control_response"' "$fixture" | grep -q "\"request_id\":\"$rid\"" ||
+			printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s"}}\n' "$rid"
+		;;
+	esac
+}
+
+exec 3<&0
+while IFS= read -r line || [ -n "$line" ]; do
+	case $line in
+	'#wait') take || exit 0 ;;
+	'#sleep '*) sleep "${line#\#sleep }" ;;
+	'#'*) ;;
+	*'"isReplay":true'*)
+		set -- $uuids
+		if [ $# -gt 0 ]; then
+			line=$(printf '%s\n' "$line" | sed "s/\"uuid\":\"[^\"]*\"/\"uuid\":\"$1\"/")
+			shift
+			uuids=$*
+		fi
+		printf '%s\n' "$line"
+		;;
+	*) printf '%s\n' "$line" ;;
+	esac
+done <"$fixture"
+while take; do :; done

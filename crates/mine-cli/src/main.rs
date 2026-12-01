@@ -11,6 +11,7 @@ use mine_core::proto::{FromDaemon, ToDaemon};
 use mine_core::session::{self, Kind, NewSession, SessionInfo, SessionState, View, session_id};
 use mine_core::{hooks, paths, project};
 
+mod chat;
 mod client;
 mod daemon;
 mod hold;
