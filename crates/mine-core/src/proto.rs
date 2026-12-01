@@ -10,14 +10,16 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
+use crate::chat::{Content, Item, Priority, With};
 use crate::profiles::ProfileInfo;
 use crate::session::{NewSession, SessionInfo};
 
 /// Protocol version between client and daemon. `Colors` was added in 2, `Focus` in 3, and in 4 the hello reply's `features` and
-/// `daemon`, `Profiles`, `ReloadProfiles`, `Presence`, `Ask`, `Answer` and `AskReply`. Up to 3 a side dropped the connection on a
-/// message type it didn't know; from 4 it ignores it ([`ToDaemon::Unknown`], [`FromDaemon::Unknown`]). New behavior is gated on
-/// a feature name in the hello reply.
-pub const VERSION: u32 = 4;
+/// `daemon`, `Profiles`, `ReloadProfiles`, `Presence`, `Ask`, `Answer` and `AskReply`. 5 added chat sessions: `Transcript`, `Item`,
+/// `ItemDelta`, `Send`, `Interrupt`, `SetModel`, `SetEffort`, `SetPermissionMode`, `OpenInTerminal` and `Answer`'s `with`, and a
+/// client below 5 is refused a chat session. Up to 3 a side dropped the connection on a message type it didn't know; from 4 it
+/// ignores it ([`ToDaemon::Unknown`], [`FromDaemon::Unknown`]). New behavior is gated on a feature name in the hello reply.
+pub const VERSION: u32 = 5;
 /// The oldest client version the daemon serves. The app bundle and the CLI are updated separately, so a daemon serves older clients
 /// and sends each only what its version knows.
 pub const MIN_CLIENT_VERSION: u32 = 3;
@@ -202,11 +204,46 @@ pub enum ToDaemon {
         summary: String,
     },
     /// The user's answer to held request `request` of session `id` ([`crate::session::PendingAsk`]). One that is no longer pending
-    /// is ignored.
+    /// is ignored. `with` is what a chat session's answer adds to a plain allow; a v4 client never sends it.
     Answer {
         id: String,
         request: u64,
         allow: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        with: Option<With>,
+    },
+    /// A message the user sends to chat session `id`. `priority` says when one sent during a turn is taken in.
+    Send {
+        id: String,
+        content: Vec<Content>,
+        #[serde(default)]
+        priority: Option<Priority>,
+    },
+    /// Stops chat session `id`'s turn.
+    Interrupt {
+        id: String,
+    },
+    /// Changes chat session `id`'s model (a `--model` name). It lands in meta and `ChatInfo` once Claude confirms it; Claude's
+    /// refusal becomes a Note.
+    SetModel {
+        id: String,
+        model: String,
+    },
+    /// Changes chat session `id`'s effort (an `--effort` level). It lands in meta once Claude confirms it; Claude's refusal
+    /// becomes a Note. The daemon refuses it while `CLAUDE_CODE_EFFORT_LEVEL` is set.
+    SetEffort {
+        id: String,
+        effort: String,
+    },
+    /// Changes chat session `id`'s permission mode (a `--permission-mode` value). It lands in meta and `ChatInfo` once Claude
+    /// confirms it; Claude's refusal becomes a Note.
+    SetPermissionMode {
+        id: String,
+        mode: String,
+    },
+    /// Opens chat session `id`'s conversation as a terminal session.
+    OpenInTerminal {
+        id: String,
     },
     /// A message type from a newer client. Ignored.
     #[serde(other)]
@@ -226,6 +263,10 @@ pub struct DaemonInfo {
 /// Messages the daemon sends to a client.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(tag = "t")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "`ItemDelta`, a streaming chat's hot path, and `Item` live from one line to their handler, so boxing the large `Item` would only add an allocation each"
+)]
 pub enum FromDaemon {
     /// `version` is the one both sides speak: the client's, or the daemon's if the client is newer. A daemon older than 4 sends
     /// neither `features` nor `daemon`.
@@ -259,6 +300,22 @@ pub enum FromDaemon {
     /// The answer to an `Ask`, on its connection only.
     AskReply {
         decision: Decision,
+    },
+    /// A chat session's items so far: what `Attach` sends in place of `Snapshot` for one.
+    Transcript {
+        id: String,
+        items: Vec<Item>,
+    },
+    /// A new item of chat session `id`, or one that changed (same `id`).
+    Item {
+        id: String,
+        item: Item,
+    },
+    /// Text appended to item `item_id` of chat session `id`.
+    ItemDelta {
+        id: String,
+        item_id: String,
+        text: String,
     },
     /// A message type from a newer daemon. Ignored.
     #[serde(other)]
@@ -322,7 +379,8 @@ pub async fn recv<R: AsyncBufRead + Unpin, T: DeserializeOwned>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::session::{Kind, NewSession};
+    use crate::chat::Body;
+    use crate::session::{Kind, NewSession, View};
     use std::path::PathBuf;
 
     #[test]
@@ -396,6 +454,7 @@ mod tests {
                 kind: Kind::Codex,
                 account: None,
                 model: Some("m".into()),
+                view: View::Terminal,
             },
         };
         let mut buf = Vec::new();
@@ -413,6 +472,95 @@ mod tests {
         assert_eq!(
             read_msg::<_, FromDaemon>(&mut &line[..]).unwrap(),
             Some(FromDaemon::Unknown)
+        );
+    }
+
+    #[test]
+    fn v5_messages_round_trip() {
+        let id = || "k-a".to_string();
+        let item = Item {
+            id: "i1".into(),
+            parent: None,
+            ms: 1,
+            body: Body::Assistant {
+                text: "hi".into(),
+                done: false,
+            },
+        };
+        let from = [
+            FromDaemon::Transcript {
+                id: id(),
+                items: vec![item.clone()],
+            },
+            FromDaemon::Item { id: id(), item },
+            FromDaemon::ItemDelta {
+                id: id(),
+                item_id: "i1".into(),
+                text: " there".into(),
+            },
+        ];
+        let to = [
+            ToDaemon::Send {
+                id: id(),
+                content: vec![Content::Text { text: "go".into() }],
+                priority: Some(Priority::Next),
+            },
+            ToDaemon::Interrupt { id: id() },
+            ToDaemon::SetModel {
+                id: id(),
+                model: "opus".into(),
+            },
+            ToDaemon::SetEffort {
+                id: id(),
+                effort: "high".into(),
+            },
+            ToDaemon::SetPermissionMode {
+                id: id(),
+                mode: "plan".into(),
+            },
+            ToDaemon::OpenInTerminal { id: id() },
+            ToDaemon::Answer {
+                id: id(),
+                request: 1,
+                allow: true,
+                with: Some(With::Answers(vec!["Yes".into()])),
+            },
+        ];
+        let mut buf = Vec::new();
+        for m in &from {
+            write_msg(&mut buf, m).unwrap();
+        }
+        let mut r = &buf[..];
+        for m in from {
+            assert_eq!(read_msg::<_, FromDaemon>(&mut r).unwrap(), Some(m));
+        }
+        let mut buf = Vec::new();
+        for m in &to {
+            write_msg(&mut buf, m).unwrap();
+        }
+        let mut r = &buf[..];
+        for m in to {
+            assert_eq!(read_msg::<_, ToDaemon>(&mut r).unwrap(), Some(m));
+        }
+        // A v4 client's `Answer` has no `with`, and a `Send` without `priority` is `None`.
+        let v4 = br#"{"t":"Answer","id":"a","request":1,"allow":true}"#;
+        assert_eq!(
+            read_msg::<_, ToDaemon>(&mut &v4[..]).unwrap(),
+            Some(ToDaemon::Answer {
+                id: "a".into(),
+                request: 1,
+                allow: true,
+                with: None
+            })
+        );
+        let send = br#"{"t":"Send","id":"a","content":[]}"#;
+        assert_eq!(
+            read_msg::<_, ToDaemon>(&mut &send[..]).unwrap(),
+            Some(ToDaemon::Send {
+                id: "a".into(),
+                content: Vec::new(),
+                priority: None
+            })
         );
     }
 

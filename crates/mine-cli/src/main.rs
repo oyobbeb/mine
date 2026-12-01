@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use mine_core::conn::Conn;
 use mine_core::profiles::Profiles;
 use mine_core::proto::{FromDaemon, ToDaemon};
-use mine_core::session::{self, Kind, NewSession, SessionInfo, SessionState, session_id};
+use mine_core::session::{self, Kind, NewSession, SessionInfo, SessionState, View, session_id};
 use mine_core::{hooks, paths, project};
 
 mod client;
@@ -112,6 +112,7 @@ impl NewArgs {
             kind,
             account: self.profile,
             model: self.model,
+            view: View::Terminal,
         })
     }
 }

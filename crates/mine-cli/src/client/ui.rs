@@ -713,7 +713,7 @@ fn draw_status(f: &mut Frame, area: Rect, m: &Model) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mine_core::session::{Kind, Meta, Restore, SessionState::*};
+    use mine_core::session::{Kind, Meta, Restore, SessionState::*, View};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::{Buffer, Cell};
@@ -742,11 +742,15 @@ mod tests {
                 created_ms: 0,
                 resume_id: None,
                 closed: false,
+                view: View::Terminal,
+                effort: None,
+                mode: None,
             },
             state,
             waiting: waiting.map(str::to_string),
             alive: true,
             pending: None,
+            chat: None,
         }
     }
 

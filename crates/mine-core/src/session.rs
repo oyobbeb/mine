@@ -47,6 +47,14 @@ pub enum Restore {
     None,
 }
 
+/// How a session is shown. A session from before chat sessions, or an older client's `New`, is `Terminal`.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum View {
+    #[default]
+    Terminal,
+    Chat,
+}
+
 /// Spec the client sends when creating a new session.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NewSession {
@@ -55,6 +63,8 @@ pub struct NewSession {
     pub kind: Kind,
     pub account: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub view: View,
 }
 
 /// Value stored in the session directory's `meta.json`.
@@ -70,6 +80,14 @@ pub struct Meta {
     pub created_ms: u64,
     pub resume_id: Option<String>,
     pub closed: bool,
+    #[serde(default)]
+    pub view: View,
+    /// A chat session's effort (`--effort`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// A chat session's permission mode (`--permission-mode`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 /// One session the daemon reports to clients.
@@ -82,6 +100,20 @@ pub struct SessionInfo {
     /// A Claude permission request the daemon is holding for an answer from a client. A list from a daemon before `ask` has none.
     #[serde(default)]
     pub pending: Option<PendingAsk>,
+    /// What a chat session's agent reports. `None` for a terminal session, and in a list from a daemon before `chat`.
+    #[serde(default)]
+    pub chat: Option<ChatInfo>,
+}
+
+/// A chat session's live settings, as its agent reports them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct ChatInfo {
+    pub model: Option<String>,
+    pub mode: Option<String>,
+    /// The slash commands the agent offers.
+    pub commands: Vec<String>,
+    /// `CLAUDE_CODE_EFFORT_LEVEL` sets the effort, so it can't be changed.
+    pub effort_locked: bool,
 }
 
 /// A held permission request. `request` names it in `ToDaemon::Answer`, so an answer meant for an earlier request can't hit this one.
@@ -370,6 +402,9 @@ mod tests {
             created_ms: 1_763_600_000_000,
             resume_id: Some("s1".into()),
             closed: false,
+            view: View::Terminal,
+            effort: None,
+            mode: None,
         }
     }
 
@@ -433,6 +468,9 @@ mod tests {
             created_ms: 0,
             resume_id: None,
             closed: false,
+            view: View::Terminal,
+            effort: None,
+            mode: None,
         }
     }
 
@@ -521,6 +559,38 @@ mod tests {
     }
 
     #[test]
+    fn old_meta_and_specs_default_to_terminal() {
+        // A `meta.json` written before chat sessions, and an older client's `New`.
+        let old: Meta = serde_json::from_value(json!({
+            "id": "k1-rust", "project": "/work/mine", "name": "rust", "kind": "Claude", "account": null,
+            "model": null, "restore": "Resume", "created_ms": 0, "resume_id": null, "closed": false,
+        }))
+        .unwrap();
+        assert_eq!(
+            (old.view, &old.effort, &old.mode),
+            (View::Terminal, &None, &None)
+        );
+        assert_eq!(old, meta(Kind::Claude, None));
+        let spec: NewSession = serde_json::from_value(json!({
+            "project": "/work/mine", "name": "rust", "kind": "Claude", "account": null, "model": null,
+        }))
+        .unwrap();
+        assert_eq!(spec.view, View::Terminal);
+        // A list from a daemon before `chat` has none.
+        let info = SessionInfo {
+            meta: sample_meta(),
+            state: SessionState::Idle,
+            waiting: None,
+            alive: true,
+            pending: None,
+            chat: None,
+        };
+        let mut v = serde_json::to_value(&info).unwrap();
+        v.as_object_mut().unwrap().remove("chat");
+        assert_eq!(serde_json::from_value::<SessionInfo>(v).unwrap(), info);
+    }
+
+    #[test]
     fn ask_pending_defaults_in_old_session_lists() {
         // A list from a daemon before `ask` has no `pending`.
         let info = SessionInfo {
@@ -529,6 +599,7 @@ mod tests {
             waiting: None,
             alive: true,
             pending: None,
+            chat: None,
         };
         let mut v = serde_json::to_value(&info).unwrap();
         v.as_object_mut().unwrap().remove("pending");

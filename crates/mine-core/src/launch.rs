@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use crate::profiles::{ProfileInfo, ProfileKind};
-use crate::session::{Kind, NewSession, SessionInfo};
+use crate::session::{Kind, NewSession, SessionInfo, View};
 
 /// What can be picked on the start screen. `Profile` holds a profile id. Only `Typed` does not create a session right away; it takes
 /// the profile, name and model as typed input ([`view::parse_new`](crate::view::parse_new) format).
@@ -120,6 +120,7 @@ pub fn new_session(
         kind,
         account,
         model: None,
+        view: View::Terminal,
     })
 }
 
@@ -168,11 +169,15 @@ mod tests {
                 created_ms: 0,
                 resume_id: None,
                 closed: false,
+                view: View::Terminal,
+                effort: None,
+                mode: None,
             },
             state,
             waiting: None,
             alive: true,
             pending: None,
+            chat: None,
         }
     }
 

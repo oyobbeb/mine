@@ -303,12 +303,16 @@ impl Model {
                 Vec::new()
             }
             // The connection checked the version. A screen for another session was sent before the attached session changed, so drop it.
-            // The connection already skips unknown messages, and `AskReply` only goes to a hook's own connection.
+            // The connection already skips unknown messages, `AskReply` only goes to a hook's own connection, and the app doesn't show
+            // chat sessions yet.
             LinkEvent::Msg(
                 FromDaemon::Hello { .. }
                 | FromDaemon::Snapshot { .. }
                 | FromDaemon::Output { .. }
                 | FromDaemon::AskReply { .. }
+                | FromDaemon::Transcript { .. }
+                | FromDaemon::Item { .. }
+                | FromDaemon::ItemDelta { .. }
                 | FromDaemon::Unknown,
             ) => Vec::new(),
         }
@@ -715,6 +719,7 @@ impl Model {
             id: id.to_string(),
             request,
             allow,
+            with: None,
         })]
     }
 
@@ -849,7 +854,7 @@ pub(crate) mod tests {
     use super::*;
     use alacritty_terminal::grid::Dimensions;
     use mine_core::profiles::ProfileKind;
-    use mine_core::session::{Kind, Meta, Restore};
+    use mine_core::session::{Kind, Meta, Restore, View};
 
     fn s(project: &str, name: &str, state: SessionState) -> SessionInfo {
         SessionInfo {
@@ -864,11 +869,15 @@ pub(crate) mod tests {
                 created_ms: 0,
                 resume_id: None,
                 closed: false,
+                view: View::Terminal,
+                effort: None,
+                mode: None,
             },
             state,
             waiting: None,
             alive: true,
             pending: None,
+            chat: None,
         }
     }
 
@@ -1143,6 +1152,7 @@ pub(crate) mod tests {
                 kind,
                 account: account.map(str::to_string),
                 model: None,
+                view: View::Terminal,
             },
         })
     }
@@ -1812,6 +1822,7 @@ pub(crate) mod tests {
             id: id.into(),
             request,
             allow,
+            with: None,
         })
     }
 

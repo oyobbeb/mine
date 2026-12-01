@@ -54,7 +54,7 @@ use mine_core::proto::{
 };
 use mine_core::screen::Screen;
 use mine_core::session::{
-    self, Kind, Meta, NewSession, PendingAsk, Restore, SessionInfo, SessionState, session_id,
+    self, Kind, Meta, NewSession, PendingAsk, Restore, SessionInfo, SessionState, View, session_id,
     validate_name,
 };
 use mine_core::share;
@@ -93,9 +93,11 @@ const HOLD_READ_BUF: usize = 64 * 1024;
 // To cut it further, count the queue in bytes.
 const BATCH_MAX: usize = 16 * 1024;
 /// The features this daemon announces in its hello reply. Clients gate new behavior on these names, not on the version alone.
-const FEATURES: &[&str] = &["profiles", "presence", "ask"];
+const FEATURES: &[&str] = &["profiles", "presence", "ask", "chat"];
 /// The first client version that knows `FromDaemon::Profiles`.
 const PROFILES_SINCE: u32 = 4;
+/// The first client version that knows chat sessions. An older one is refused a `View::Chat` session.
+const CHAT_SINCE: u32 = 5;
 /// How long a permission request is held before it goes to Claude's own prompt. `MINE_ASK_TIMEOUT_MS` overrides it (tests).
 const ASK_TIMEOUT: Duration = Duration::from_secs(120);
 /// A lone ⌃C or Esc press, as the whole `Input`: the legacy bytes, then what the app's encoder and the TUI's outer terminal send
@@ -541,7 +543,9 @@ async fn handle(shared: &Shared, client: u64, msg: ToDaemon) -> bool {
         }
         // `serve_client` hands it the connection before it gets here.
         ToDaemon::Ask { .. } => {}
-        ToDaemon::Answer { id, request, allow } => shared.lock().await.answer(&id, request, allow),
+        ToDaemon::Answer {
+            id, request, allow, ..
+        } => shared.lock().await.answer(&id, request, allow),
         ToDaemon::Colors { fg, bg } => shared.lock().await.set_colors(&fg, &bg),
         ToDaemon::Focus { focused } => {
             shared
@@ -557,6 +561,13 @@ async fn handle(shared: &Shared, client: u64, msg: ToDaemon) -> bool {
             .lock()
             .await
             .presence(client, visible, last_input_ms, Some(viewing)),
+        // A chat session's controls. Nothing handles them yet.
+        ToDaemon::Send { .. }
+        | ToDaemon::Interrupt { .. }
+        | ToDaemon::SetModel { .. }
+        | ToDaemon::SetEffort { .. }
+        | ToDaemon::SetPermissionMode { .. }
+        | ToDaemon::OpenInTerminal { .. } => {}
     }
     shared.lock().await.clients.contains_key(&client)
 }
@@ -626,6 +637,9 @@ async fn create(shared: &Shared, spec: NewSession) -> Result<()> {
         created_ms: now_ms(),
         resume_id: None,
         closed: false,
+        view: spec.view,
+        effort: None,
+        mode: None,
     };
     let dir = start.state.session_dir(&id);
     // Start it outside the lock. Other sessions' output and clients don't stall while the holder process starts.
@@ -689,9 +703,12 @@ fn close_meta(mut meta: Meta, dir: &Path) -> Result<()> {
     meta.save(dir)
 }
 
-/// `Attach`: if the session was left unattached, first try reattaching. If it's an ended claude or codex session with a resume id,
-/// first start it again. Then attach.
+/// `Attach`: a client too old for a chat session is refused before anything else. If the session was left unattached, first try
+/// reattaching. If it's an ended claude or codex session with a resume id, first start it again. Then attach.
 async fn attach(shared: &Shared, client: u64, id: &str, size: (u16, u16)) {
+    if shared.lock().await.refuse_chat(client, id) {
+        return;
+    }
     let retry = shared.lock().await.begin_relink(id);
     if let Some(sock) = retry {
         let link = connect_holder(&sock).await;
@@ -1172,6 +1189,7 @@ impl Sess {
             waiting: self.waiting.clone(),
             alive: self.hold.is_some() || self.unlinked,
             pending: self.pending.as_ref().map(|p| p.info.clone()),
+            chat: None,
         }
     }
 
@@ -1609,6 +1627,28 @@ impl Daemon {
         }
         s.busy = true;
         Some(self.state.hold_sock(id))
+    }
+
+    /// Sends an `Error` to a client older than `CHAT_SINCE` that asks for a chat session, which it can't show. Returns whether it
+    /// did; the client's attachment is left as it was.
+    fn refuse_chat(&mut self, client: u64, id: &str) -> bool {
+        let old = self
+            .clients
+            .get(&client)
+            .is_some_and(|c| c.version < CHAT_SINCE);
+        let Some(s) = self
+            .sessions
+            .get(id)
+            .filter(|s| old && s.meta.view == View::Chat)
+        else {
+            return false;
+        };
+        let message = format!(
+            "{} is a chat session. Update mine to open it here.",
+            s.meta.name
+        );
+        self.send(client, FromDaemon::Error { message });
+        true
     }
 
     /// Makes the client a session subscriber, fits the size, and sends a snapshot.

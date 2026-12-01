@@ -187,7 +187,7 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    use mine_core::session::{Kind, Meta, PendingAsk, Restore, SessionState};
+    use mine_core::session::{Kind, Meta, PendingAsk, Restore, SessionState, View};
     use ratatui::buffer::Buffer;
     use ratatui::layout::Rect;
 
@@ -205,6 +205,9 @@ mod tests {
                 created_ms: 0,
                 resume_id: None,
                 closed: false,
+                view: View::Terminal,
+                effort: None,
+                mode: None,
             },
             state: SessionState::Approval,
             waiting: None,
@@ -214,6 +217,7 @@ mod tests {
                 summary: summary.into(),
                 since_ms,
             }),
+            chat: None,
         }
     }
 

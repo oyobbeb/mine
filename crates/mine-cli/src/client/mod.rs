@@ -357,11 +357,14 @@ impl App {
                 self.dirty = true;
             }
             // The version was checked at connect time, and the other sessions' screens are no longer viewed. The connection already
-            // skips unknown messages, and `AskReply` only goes to a hook's own connection.
+            // skips unknown messages, `AskReply` only goes to a hook's own connection, and this client doesn't show chat sessions yet.
             FromDaemon::Hello { .. }
             | FromDaemon::Snapshot { .. }
             | FromDaemon::Output { .. }
             | FromDaemon::AskReply { .. }
+            | FromDaemon::Transcript { .. }
+            | FromDaemon::Item { .. }
+            | FromDaemon::ItemDelta { .. }
             | FromDaemon::Unknown => {}
         }
     }
@@ -627,6 +630,7 @@ impl App {
                         id: entry.id,
                         request: entry.request,
                         allow: key == Key::Allow,
+                        with: None,
                     });
                 }
             }
@@ -2117,7 +2121,7 @@ mod tests {
     }
 
     fn shell(name: &str) -> SessionInfo {
-        use mine_core::session::{Kind, Meta, Restore, SessionState};
+        use mine_core::session::{Kind, Meta, Restore, SessionState, View};
         SessionInfo {
             meta: Meta {
                 id: format!("p-{name}"),
@@ -2130,11 +2134,15 @@ mod tests {
                 created_ms: 0,
                 resume_id: None,
                 closed: false,
+                view: View::Terminal,
+                effort: None,
+                mode: None,
             },
             state: SessionState::Idle,
             waiting: None,
             alive: true,
             pending: None,
+            chat: None,
         }
     }
 
@@ -2166,7 +2174,7 @@ mod tests {
 
     /// The `New` the launcher sends to create in `/p`.
     fn new_session(kind: Kind, account: Option<&str>, name: &str) -> ToDaemon {
-        use mine_core::session::NewSession;
+        use mine_core::session::{NewSession, View};
         ToDaemon::New {
             spec: NewSession {
                 project: PathBuf::from("/p"),
@@ -2174,6 +2182,7 @@ mod tests {
                 kind,
                 account: account.map(str::to_string),
                 model: None,
+                view: View::Terminal,
             },
         }
     }
@@ -2614,6 +2623,7 @@ mod tests {
             id: id.into(),
             request,
             allow,
+            with: None,
         }
     }
 

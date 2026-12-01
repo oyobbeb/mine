@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 
 use crate::profiles::ProfileInfo;
 use crate::project::project_key;
-use crate::session::{Kind, NewSession, SessionInfo, SessionState, validate_name};
+use crate::session::{Kind, NewSession, SessionInfo, SessionState, View, validate_name};
 
 /// Project icon colors. `RailItem::color` is an index into this array.
 pub const PROJECT_COLORS: [&str; 6] = [
@@ -184,6 +184,7 @@ pub fn parse_new(input: &str, project: &Path, profiles: &[ProfileInfo]) -> Resul
         kind,
         account,
         model,
+        view: View::Terminal,
     })
 }
 
@@ -206,11 +207,15 @@ mod tests {
                 created_ms: 0,
                 resume_id: None,
                 closed: false,
+                view: View::Terminal,
+                effort: None,
+                mode: None,
             },
             state,
             waiting: None,
             alive: true,
             pending: None,
+            chat: None,
         }
     }
 

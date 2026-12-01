@@ -1,342 +1,22 @@
-//! Integration test for the daemon and headless commands. Starts the daemon and holder processes with the real binary.
-//!
-//! Every `mine` command runs in a temporary project directory with a `.git` folder, with a separate short `/tmp` state directory
-//! (`MINE_STATE_DIR`), a temporary `HOME` (so the real `~/.claude` is never linked or read), `SHELL=/bin/sh` and a no-op `MINE_NOTIFY`.
-//! The test process's own environment is left untouched.
+//! Integration test for the daemon and headless commands, on the harness in `common`.
+
+mod common;
 
 use std::ffi::OsString;
-use std::fs::{self, File, TryLockError};
-use std::io::{BufReader, Read, Write};
+use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::Output;
 use std::time::{Duration, Instant};
 
+use common::*;
 use mine_core::paths::State;
-use mine_core::project::project_key;
 use mine_core::proto::{
-    Decision, FromDaemon, HoldIn, HoldOut, MIN_CLIENT_VERSION, ToDaemon, VERSION, read_msg,
-    write_msg,
+    Decision, FromDaemon, HoldOut, MIN_CLIENT_VERSION, ToDaemon, VERSION, read_msg, write_msg,
 };
-use mine_core::session::{Kind, Meta, NewSession, PendingAsk, Restore, SessionState, session_id};
-
-/// Maximum time for socket reads and waiting on conditions. Generous so that it holds up even when many tests run together and slow things down.
-const WAIT: Duration = Duration::from_secs(10);
-
-/// The project directory and state directory one test uses. When dropped, it cleans up the daemon and holder processes.
-struct St {
-    root: PathBuf,
-    project: PathBuf,
-    /// The `HOME` every command gets: an empty directory unless a test fills it.
-    home: PathBuf,
-    /// If set, it's prepended to `PATH` (a fake `claude`, etc.).
-    path_front: Option<PathBuf>,
-    /// Environment variables to add to the `mine` command (and the daemon it starts). Overrides the earlier defaults (`SHELL`, etc.).
-    env: Vec<(&'static str, OsString)>,
-    _state: tempfile::TempDir,
-    _project: tempfile::TempDir,
-}
-
-fn tmp() -> tempfile::TempDir {
-    tempfile::Builder::new()
-        .prefix("m")
-        .tempdir_in("/tmp")
-        .unwrap()
-}
-
-fn state() -> St {
-    let state = tmp();
-    let project = tmp();
-    fs::create_dir(project.path().join(".git")).unwrap();
-    let home = state.path().join("h");
-    fs::create_dir(&home).unwrap();
-    St {
-        root: state.path().join("s"),
-        project: project.path().canonicalize().unwrap(),
-        home,
-        path_front: None,
-        env: Vec::new(),
-        _state: state,
-        _project: project,
-    }
-}
-
-fn state_with_path(dir: &Path) -> St {
-    let mut st = state();
-    st.path_front = Some(dir.to_path_buf());
-    st
-}
-
-impl St {
-    fn sock(&self) -> PathBuf {
-        self.root.join("daemon.sock")
-    }
-
-    fn id(&self, name: &str) -> String {
-        session_id(&project_key(&self.project), name)
-    }
-
-    fn command(&self, args: &[&str]) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mine"));
-        cmd.args(args)
-            .current_dir(&self.project)
-            .env("MINE_STATE_DIR", &self.root)
-            .env("HOME", &self.home)
-            .env("SHELL", "/bin/sh")
-            // Never pop real notifications on the user's screen. A test that checks them sets its own fake.
-            .env("MINE_NOTIFY", "/usr/bin/true");
-        if let Some(front) = &self.path_front {
-            let path = std::env::var_os("PATH").unwrap_or_default();
-            let mut joined = front.clone().into_os_string();
-            joined.push(":");
-            joined.push(path);
-            cmd.env("PATH", joined);
-        }
-        for (key, value) in &self.env {
-            cmd.env(key, value);
-        }
-        cmd
-    }
-}
-
-impl Drop for St {
-    fn drop(&mut self) {
-        // Kill the daemon first so it doesn't reattach to the holder processes.
-        if let Some(pid) = daemon_pid(self) {
-            // SAFETY: kill takes only integer arguments. The pid was read from the pid file locked by the daemon this test started.
-            unsafe { libc::kill(pid, libc::SIGKILL) };
-            let deadline = Instant::now() + WAIT;
-            while UnixStream::connect(self.sock()).is_ok() && Instant::now() < deadline {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-        }
-        let socks: Vec<PathBuf> = fs::read_dir(self.root.join("run"))
-            .map(|entries| entries.filter_map(|e| e.ok().map(|e| e.path())).collect())
-            .unwrap_or_default();
-        for sock in &socks {
-            kill_holder(sock);
-        }
-    }
-}
-
-/// Sends `Kill` to the holder process, then reads and discards the replay until it ends (up to `WAIT`).
-fn kill_holder(sock: &Path) {
-    let Ok(stream) = UnixStream::connect(sock) else {
-        return;
-    };
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
-    let _ = write_msg(&mut &stream, &HoldIn::Kill);
-    let mut sink = vec![0u8; 64 * 1024];
-    let deadline = Instant::now() + WAIT;
-    while Instant::now() < deadline && sock.exists() {
-        if let Ok(0) = (&stream).read(&mut sink) {
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-}
-
-/// pid of the live daemon. The daemon keeps the pid file locked, so if it can be locked, there is no daemon.
-fn daemon_pid(st: &St) -> Option<i32> {
-    let path = st.root.join("daemon.pid");
-    let file = File::open(&path).ok()?;
-    match file.try_lock() {
-        Err(TryLockError::WouldBlock) => fs::read_to_string(&path).ok()?.trim().parse().ok(),
-        _ => None,
-    }
-}
-
-/// Runs `mine` and checks that it succeeded.
-fn mine(st: &St, args: &[&str]) -> Output {
-    let out = mine_raw(st, args);
-    assert!(
-        out.status.success(),
-        "mine {args:?} failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    out
-}
-
-fn mine_raw(st: &St, args: &[&str]) -> Output {
-    st.command(args)
-        .stdin(Stdio::null())
-        .output()
-        .expect("couldn't run mine")
-}
-
-fn mine_stdin(st: &St, args: &[&str], input: &str) -> Output {
-    let mut child = st
-        .command(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success(), "mine {args:?} failed");
-    out
-}
-
-fn ls(st: &St) -> Vec<Vec<String>> {
-    let out = mine(st, &["ls"]);
-    String::from_utf8(out.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| line.split('\t').map(str::to_owned).collect())
-        .collect()
-}
-
-fn session_dir(st: &St, name: &str) -> String {
-    st.root
-        .join("sessions")
-        .join(st.id(name))
-        .to_string_lossy()
-        .into_owned()
-}
-
-/// SIGKILLs the daemon via the pid file and waits until the socket no longer accepts connections.
-fn kill_daemon(st: &St) {
-    let pid = daemon_pid(st).expect("the daemon isn't running");
-    // SAFETY: kill takes only integer arguments. The pid was read from the pid file that this test's daemon keeps locked.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
-    wait_until(|| UnixStream::connect(st.sock()).is_err());
-}
-
-/// Waits up to `WAIT` for the condition to become true.
-fn wait_until(mut cond: impl FnMut() -> bool) {
-    let deadline = Instant::now() + WAIT;
-    while !cond() {
-        assert!(
-            Instant::now() < deadline,
-            "the condition didn't become true within {WAIT:?}"
-        );
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// A small socket client that imitates `Conn`.
-struct Client {
-    reader: BufReader<UnixStream>,
-    writer: UnixStream,
-    key: String,
-    attached: Option<String>,
-}
-
-/// Attaches to an already running daemon without saying Hello.
-fn connect(st: &St) -> Client {
-    let stream = UnixStream::connect(st.sock()).expect("couldn't connect to the daemon");
-    Client {
-        writer: stream.try_clone().unwrap(),
-        reader: BufReader::new(stream),
-        key: project_key(&st.project),
-        attached: None,
-    }
-}
-
-/// Attaches to an already running daemon, exchanges Hello, and takes the profile list that follows it.
-fn client(st: &St) -> Client {
-    let mut c = connect(st);
-    c.send(&ToDaemon::Hello { version: VERSION });
-    assert!(matches!(c.recv(), Some(FromDaemon::Hello { version, .. }) if version == VERSION));
-    assert!(matches!(c.recv(), Some(FromDaemon::Profiles { .. })));
-    c
-}
-
-impl Client {
-    fn send(&mut self, msg: &ToDaemon) {
-        write_msg(&mut self.writer, msg).unwrap();
-    }
-
-    /// The next message. `None` if the connection has ended. Panics if none arrives within `WAIT`.
-    fn recv(&mut self) -> Option<FromDaemon> {
-        self.reader.get_ref().set_read_timeout(Some(WAIT)).unwrap();
-        read_msg(&mut self.reader).expect("couldn't read a message in time")
-    }
-
-    /// Attaches at size 80x24 and returns the snapshot as text.
-    fn attach(&mut self, name: &str) -> String {
-        self.attach_sized(name, 80, 24)
-    }
-
-    fn attach_sized(&mut self, name: &str, cols: u16, rows: u16) -> String {
-        let id = session_id(&self.key, name);
-        self.send(&ToDaemon::Attach {
-            id: id.clone(),
-            cols,
-            rows,
-        });
-        self.attached = Some(id.clone());
-        loop {
-            match self.recv().expect("the connection dropped") {
-                FromDaemon::Snapshot { id: got, data } if got == id => {
-                    return String::from_utf8_lossy(&data).into_owned();
-                }
-                FromDaemon::Error { message } => panic!("couldn't attach: {message}"),
-                _ => {}
-            }
-        }
-    }
-
-    fn input(&mut self, text: &str) {
-        let id = self.attached.clone().expect("no attached session");
-        self.send(&ToDaemon::Input {
-            id,
-            data: text.as_bytes().to_vec(),
-        });
-    }
-
-    /// Reads up to `WAIT` until `needle` appears in the attached session's output.
-    fn wait_output(&mut self, needle: &str) {
-        self.read_output(
-            |seen| String::from_utf8_lossy(seen).contains(needle),
-            needle,
-            false,
-        );
-    }
-
-    /// Reads up to `WAIT` until the attached session's output exceeds `n` bytes or the daemon drops this lagging client.
-    fn wait_bytes_or_drop(&mut self, n: usize) {
-        self.read_output(|seen| seen.len() > n, &format!("{n} bytes"), true);
-    }
-
-    fn read_output(&mut self, mut done: impl FnMut(&[u8]) -> bool, what: &str, eof_ok: bool) {
-        let id = self.attached.clone().expect("no attached session");
-        let deadline = Instant::now() + WAIT;
-        let mut seen = Vec::new();
-        loop {
-            let left = deadline
-                .checked_duration_since(Instant::now())
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{what} not in the output: {:?}",
-                        String::from_utf8_lossy(&seen)
-                    )
-                });
-            self.reader.get_ref().set_read_timeout(Some(left)).unwrap();
-            match read_msg::<_, FromDaemon>(&mut self.reader) {
-                Ok(Some(FromDaemon::Output { id: got, data })) if got == id => {
-                    seen.extend(data);
-                    if done(&seen) {
-                        return;
-                    }
-                }
-                Ok(Some(_)) => {}
-                Ok(None) if eof_ok => return,
-                Ok(None) => panic!("the connection dropped"),
-                Err(e) => panic!(
-                    "{what} not in the output ({e}): {:?}",
-                    String::from_utf8_lossy(&seen)
-                ),
-            }
-        }
-    }
-}
+use mine_core::session::{Kind, Meta, NewSession, PendingAsk, Restore, SessionState, View};
 
 /// Waits until the shell session has fully started and its output has quieted down to Idle. The shell can't tell us when it will print its startup prompt
 /// (if it comes late, the session goes back to Working), so it first looks at the result of one command and then waits. The attached connection is dropped before waiting.
@@ -494,8 +174,7 @@ fn v4_hello_has_features_and_identity() {
         panic!("no Hello");
     };
     assert_eq!(version, VERSION);
-    assert!(features.iter().any(|f| f == "profiles"), "{features:?}");
-    assert!(features.iter().any(|f| f == "ask"), "{features:?}");
+    assert_eq!(features, ["profiles", "presence", "ask", "chat"]);
     let daemon = daemon.expect("no daemon identity");
     assert_eq!(Some(daemon.pid as i32), daemon_pid(&st));
     assert_eq!(daemon.version, env!("CARGO_PKG_VERSION"));
@@ -546,6 +225,7 @@ fn v3_client_still_served() {
             kind: Kind::Shell,
             account: None,
             model: None,
+            view: View::Terminal,
         },
     });
     while !matches!(next(&mut c), FromDaemon::Sessions { sessions } if sessions.iter().any(|s| s.meta.name == "old"))
@@ -1233,6 +913,9 @@ fn badly_answering_holder_keeps_session_on_restart() {
         created_ms: 1,
         resume_id: Some("s1".into()),
         closed: false,
+        view: View::Terminal,
+        effort: None,
+        mode: None,
     }
     .save(&dir)
     .unwrap();
@@ -1598,6 +1281,9 @@ fn saved_claude(st: &St, name: &str, account: &str) -> String {
         created_ms: 1,
         resume_id: Some("s1".into()),
         closed: false,
+        view: View::Terminal,
+        effort: None,
+        mode: None,
     }
     .save(&dir)
     .unwrap();
@@ -1688,6 +1374,7 @@ fn broken_config_at_start_starts_no_profile_session() {
             kind: Kind::Claude,
             account: None,
             model: None,
+            view: View::Terminal,
         },
     });
     let error = recv_until(&mut c, |m| match m {
@@ -1737,6 +1424,7 @@ fn reload_keeps_the_last_good_profiles_on_a_broken_config() {
             kind: Kind::Claude,
             account: None,
             model: None,
+            view: View::Terminal,
         },
     });
     recv_until(&mut c, |m| match m {
@@ -1781,6 +1469,7 @@ fn broken_config_fixed_by_hand_starts_without_restart() {
                     kind: Kind::Claude,
                     account: None,
                     model: None,
+                    view: View::Terminal,
                 },
             });
             recv_until(c, |m| match m {
@@ -2065,6 +1754,7 @@ impl Asking {
             id: self.st.id("c"),
             request,
             allow,
+            with: None,
         });
         sync(&mut c);
     }

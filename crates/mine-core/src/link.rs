@@ -20,6 +20,10 @@ const RETRY_MAX: Duration = Duration::from_secs(5);
 
 /// What the connection thread tells the app.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "nearly every event is a `Msg`, so a Box would only add an allocation each"
+)]
 pub enum LinkEvent {
     /// Attached to the daemon and exchanged `Hello`, which announced these features. The app sends the subscription (`List`) and
     /// reattach (`Attach`).
