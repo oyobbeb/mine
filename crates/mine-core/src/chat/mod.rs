@@ -1,7 +1,8 @@
 //! The chat view's common model (B§5.4): the items a Claude or Codex conversation becomes, the transcript that holds them, and
 //! [`Lines`], which splits a chat child's stdout into lines at their byte offsets in `raw.jsonl`. Enums name their variant in
-//! the `t` field like [`crate::proto`], except [`Answered`].
+//! the `t` field like [`crate::proto`], except [`Answered`] and [`With`].
 
+pub mod claude;
 pub mod store;
 
 use std::collections::HashMap;
@@ -119,6 +120,17 @@ pub enum Answered {
     Answers(Vec<String>),
     Cancelled,
 }
+
+/// What an answer adds to a plain allow. `Answers` holds one answer per question, in order; a multi-select joins its labels with
+/// `", "`. Externally tagged like [`Answered`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub enum With {
+    Always,
+    Answers(Vec<String>),
+}
+
+/// The most of a tool's output an item keeps.
+pub const TOOL_OUTPUT_MAX: usize = 32 * 1024; // ponytail: the tail is kept; the full text stays in raw.jsonl
 
 /// A piece of a message the user sends.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -489,5 +501,16 @@ mod tests {
             }
         );
         assert_eq!(serde_json::to_value(Priority::Next).unwrap(), json!("next"));
+        for with in [
+            With::Always,
+            With::Answers(vec!["Blue".into(), "a, b".into()]),
+        ] {
+            let text = serde_json::to_string(&with).unwrap();
+            assert_eq!(serde_json::from_str::<With>(&text).unwrap(), with);
+        }
+        assert_eq!(
+            serde_json::to_value(With::Answers(vec!["Blue".into()])).unwrap(),
+            json!({"Answers": ["Blue"]})
+        );
     }
 }
