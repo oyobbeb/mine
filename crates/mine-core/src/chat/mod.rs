@@ -224,10 +224,43 @@ impl Transcript {
     }
 }
 
+/// The number of an open request: an Approval, Question or Plan not answered yet.
+pub fn open_request(item: &Item) -> Option<u64> {
+    match &item.body {
+        Body::Approval {
+            request,
+            answer: None,
+            ..
+        }
+        | Body::Question {
+            request,
+            answer: None,
+            ..
+        }
+        | Body::Plan {
+            request,
+            answer: None,
+            ..
+        } => Some(*request),
+        _ => None,
+    }
+}
+
+/// A request's answer, if `body` is an Approval, Question or Plan.
+pub fn answer_of(body: &mut Body) -> Option<&mut Option<Answered>> {
+    match body {
+        Body::Approval { answer, .. }
+        | Body::Question { answer, .. }
+        | Body::Plan { answer, .. } => Some(answer),
+        _ => None,
+    }
+}
+
 /// A chat session's state from its items, as the list shows it. Ended is the daemon's (no holder).
 ///
-/// - Approval when a request is open. `waiting` is the oldest open request's text: "Allow <summary>?", its first question, or
-///   "Approve the plan?". `pending` is the oldest open Approval only, since Allow/Deny can't answer a question or a plan.
+/// - Approval when a request is open. `pending` is the oldest open Approval only, since Allow/Deny can't answer a question
+///   or a plan. `waiting` is its text, "Allow <summary>?", so a row's text names what its Allow answers. With no open
+///   Approval, `waiting` is the oldest open request's text: its first question, or "Approve the plan?".
 /// - Working while a User item is queued (ruling P-R8), or [`mid_turn`]. A queued message's replay replaces its item in place,
 ///   before the TurnEnd of the turn it was sent in, so the items show its own turn from its first block. The daemon also knows
 ///   the moment before that.
@@ -237,33 +270,28 @@ pub fn status(
     viewed_ms: Option<u64>,
 ) -> (SessionState, Option<String>, Option<PendingAsk>) {
     let (mut waiting, mut pending) = (None, None);
-    for i in items {
+    for i in items.iter().filter(|i| open_request(i).is_some()) {
         let text = match &i.body {
             Body::Approval {
-                request,
-                summary,
-                answer: None,
-                ..
+                request, summary, ..
             } => {
                 pending.get_or_insert_with(|| PendingAsk {
                     request: *request,
                     summary: summary.clone(),
                     since_ms: i.ms,
                 });
-                format!("Allow {summary}?")
+                continue;
             }
-            Body::Question {
-                questions,
-                answer: None,
-                ..
-            } => questions
+            Body::Question { questions, .. } => questions
                 .first()
                 .map(|q| q.question.clone())
                 .unwrap_or_default(),
-            Body::Plan { answer: None, .. } => "Approve the plan?".into(),
-            _ => continue,
+            _ => "Approve the plan?".into(),
         };
         waiting.get_or_insert(text);
+    }
+    if let Some(p) = &pending {
+        waiting = Some(format!("Allow {}?", p.summary));
     }
     if waiting.is_some() {
         return (SessionState::Approval, waiting, pending);
@@ -473,10 +501,15 @@ mod tests {
             status(&[user("u", false), item("req:r3", 9, plan)], None),
             (Approval, Some("Approve the plan?".into()), None)
         );
-        // The waiting text is the oldest open request's; pending is the oldest open Approval, since Allow/Deny can't answer a question.
+        // Pending is the oldest open Approval, since Allow/Deny can't answer a question, and the waiting text is its own, so a
+        // row never shows a question next to an Allow that approves a Write (review I1).
         assert_eq!(
             status(&[question(None), approval(None)], None),
-            (Approval, Some("Red or blue?".into()), Some(pending))
+            (
+                Approval,
+                Some("Allow Write(out.txt)?".into()),
+                Some(pending)
+            )
         );
         let blue = Answered::Answers(vec!["Blue".into()]);
         for closed in [

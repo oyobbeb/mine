@@ -4,8 +4,9 @@
 //!   fed to the session's `Screen` and sent to the clients viewing that session. The daemon sends the answers to terminal
 //!   queries from the inner app back to the holder process (it answers even if no client is attached).
 //! - A Claude chat session's holder runs `claude -p` over pipes and keeps its stdout in `raw.jsonl`. The daemon turns that
-//!   stdout into items ([`Chat`]), sends viewers `Transcript`, `Item` and `ItemDelta` instead of a screen, writes `Send` and the
-//!   controls to its stdin, and takes the session's state from the items (`chat::status`) instead of hooks.
+//!   stdout into items ([`Chat`]), sends viewers `Transcript`, `Item` and `ItemDelta` instead of a screen, writes `Send`, the
+//!   controls and `Answer` to its stdin, and takes the session's state and pending request from the items (`chat::status`)
+//!   instead of hooks.
 //! - Each client has one read task and one write task. Messages to send queue up to `QUEUE_CAP`, and the client is dropped if it overflows.
 //! - A client that sent `List` receives `Sessions` whenever the list changes after that. `List`, `New` and `Kill` are
 //!   answered directly to the requesting client with `Sessions` (or `Error`). This keeps a non-subscribed headless connection from
@@ -48,7 +49,7 @@ use tokio::time::timeout;
 use crate::chat::{self, Chat};
 use crate::hold;
 use mine_core::chat::claude::Control;
-use mine_core::chat::{Content, Priority, store};
+use mine_core::chat::{Content, Priority, With, store};
 use mine_core::conn::restart_hint;
 use mine_core::hooks::{self, Event, EventKind, now_ms};
 use mine_core::paths::{State, check_sock_path, ensure_dir};
@@ -174,6 +175,8 @@ struct Sess {
     asking: bool,
     /// The permission request held for an answer from a client.
     pending: Option<Pending>,
+    /// A chat session's oldest open Approval, from its items (`chat::status`).
+    chat_pending: Option<PendingAsk>,
     /// A chat session's conversation. `None` for a terminal session, whose `screen` is used instead.
     chat: Option<Chat>,
 }
@@ -579,8 +582,14 @@ async fn handle(shared: &Shared, client: u64, msg: ToDaemon) -> bool {
         // `serve_client` hands it the connection before it gets here.
         ToDaemon::Ask { .. } => {}
         ToDaemon::Answer {
-            id, request, allow, ..
-        } => shared.lock().await.answer(&id, request, allow),
+            id,
+            request,
+            allow,
+            with,
+        } => shared
+            .lock()
+            .await
+            .answer(client, &id, request, allow, with),
         ToDaemon::Colors { fg, bg } => shared.lock().await.set_colors(&fg, &bg),
         ToDaemon::Focus { focused } => {
             shared
@@ -1198,6 +1207,21 @@ fn spawn_quiet_timer(shared: Shared, id: String) {
     });
 }
 
+/// A chat change as viewers of session `id` get it.
+fn viewer_message(id: &str, event: chat::Event) -> FromDaemon {
+    let id = id.to_string();
+    match event {
+        chat::Event::Item(item) => FromDaemon::Item { id, item },
+        chat::Event::Delta { item_id, text } => FromDaemon::ItemDelta { id, item_id, text },
+    }
+}
+
+fn ignored(id: &str, request: u64) {
+    eprintln!(
+        "Ignoring an answer to a request that is no longer pending: {id} (request {request})"
+    );
+}
+
 /// Shows a macOS notification for a session that just started waiting for approval. The command is `MINE_NOTIFY` (default `osascript`).
 ///
 /// It is called under the global lock, so the command starts on a thread of its own, which also reaps it. Nothing waits for it.
@@ -1266,6 +1290,7 @@ impl Sess {
             busy: false,
             asking: true,
             pending: None,
+            chat_pending: None,
         }
     }
 
@@ -1275,7 +1300,8 @@ impl Sess {
             state: self.state.clone(),
             waiting: self.waiting.clone(),
             alive: self.hold.is_some() || self.unlinked,
-            pending: self.pending.as_ref().map(|p| p.info.clone()),
+            pending: (self.pending.as_ref().map(|p| p.info.clone()))
+                .or_else(|| self.chat_pending.clone()),
             chat: self.chat.as_ref().map(Chat::info),
         }
     }
@@ -1575,10 +1601,10 @@ impl Daemon {
                 eprintln!("Couldn't save the last-seen time: {id} ({e})");
             }
         }
-        let (mut state, mut waiting, resume_id) = match &s.chat {
+        let (mut state, mut waiting, chat_pending, resume_id) = match &s.chat {
             Some(chat) => {
-                let (state, waiting, _) = chat.status(s.viewed_ms);
-                (state, waiting, None)
+                let (state, waiting, pending) = chat.status(s.viewed_ms);
+                (state, waiting, pending, None)
             }
             None => {
                 let events: Vec<Event> = hooks::read_all(&dir)
@@ -1589,7 +1615,8 @@ impl Daemon {
                     .into_iter()
                     .filter(|ev| ev.ms >= s.meta.created_ms)
                     .collect();
-                hooks::fold(&events, s.viewed_ms)
+                let (state, waiting, resume_id) = hooks::fold(&events, s.viewed_ms);
+                (state, waiting, None, resume_id)
             }
         };
         // A shell session decides Working from output instead of hooks (`active` exists only for shell sessions). If the hook log decided a
@@ -1607,10 +1634,10 @@ impl Daemon {
         let new_request = asking && !s.asking;
         s.asking = asking;
         s.resume_id = resume_id.or_else(|| s.meta.resume_id.clone());
-        (s.state, s.waiting) = if s.hold.is_some() || s.unlinked {
-            (state, waiting)
+        (s.state, s.waiting, s.chat_pending) = if s.hold.is_some() || s.unlinked {
+            (state, waiting, chat_pending)
         } else {
-            (SessionState::Ended, None)
+            (SessionState::Ended, None, None)
         };
         if new_request && !watched && s.state == SessionState::Approval {
             notify(&s.meta, s.waiting.as_deref());
@@ -1619,7 +1646,8 @@ impl Daemon {
 
     /// `Ask`: holds Claude's permission request as the session's `pending` and returns its id. It passes at once (`None`) for a
     /// tool in [`hooks::PASS_TOOLS`], for a session someone is looking at (a visible client viewing it, typing or not: spec 9),
-    /// and for an unknown session.
+    /// for an unknown session, and for a chat session, whose requests come in its stream. A chat launch carries no hook, so
+    /// only a stale one asks.
     fn hold(
         &mut self,
         id: &str,
@@ -1627,7 +1655,8 @@ impl Daemon {
         summary: String,
         reply: oneshot::Sender<Decision>,
     ) -> Option<u64> {
-        if hooks::PASS_TOOLS.contains(&tool) || self.visible_viewers(id).next().is_some() {
+        let chat = (self.sessions.get(id)).is_some_and(|s| s.meta.view == View::Chat);
+        if chat || hooks::PASS_TOOLS.contains(&tool) || self.visible_viewers(id).next().is_some() {
             return None;
         }
         let request = self.next_id();
@@ -1658,13 +1687,14 @@ impl Daemon {
     }
 
     /// `Answer`: decides the held request if it is still `request`. An answer to one already decided or let go, or to an earlier
-    /// request, is ignored with a log line, so two clients answering one request make exactly one decision.
-    fn answer(&mut self, id: &str, request: u64, allow: bool) {
+    /// request, is ignored with a log line, so two clients answering one request make exactly one decision. A chat session's
+    /// answer goes to its child's stdin instead ([`Chat::answer`]).
+    fn answer(&mut self, client: u64, id: &str, request: u64, allow: bool, with: Option<With>) {
+        if self.sessions.get(id).is_some_and(|s| s.chat.is_some()) {
+            return self.answer_chat(client, id, request, allow, with.as_ref());
+        }
         let Some(p) = self.holding(id, request).and_then(|s| s.pending.take()) else {
-            eprintln!(
-                "Ignoring an answer to a request that is no longer pending: {id} (request {request})"
-            );
-            return;
+            return ignored(id, request);
         };
         let decision = if allow {
             Decision::Allow
@@ -1672,6 +1702,37 @@ impl Daemon {
             Decision::Deny
         };
         let _ = p.reply.send(decision);
+        self.refresh(id);
+        self.publish();
+    }
+
+    /// Only a running child is answered: a line written to none would leave the card answered and claude still asking.
+    fn answer_chat(
+        &mut self,
+        client: u64,
+        id: &str,
+        request: u64,
+        allow: bool,
+        with: Option<&With>,
+    ) {
+        let dir = self.state.session_dir(id);
+        let (chat, hold) = match self.live_chat(id) {
+            Ok(live) => live,
+            Err(message) => return self.send(client, FromDaemon::Error { message }),
+        };
+        let Some((data, item)) = chat.answer(request, allow, with) else {
+            return ignored(id, request);
+        };
+        // The line goes first ([`Chat::answer`]), and the card closes only once it went: a holder connection that has just
+        // ended leaves it open, to answer again once the chat is back.
+        if hold.tx.send(HoldIn::Input { data }).is_err() {
+            let name = self.sessions.get(id).map_or(id, |s| s.meta.name.as_str());
+            let message = reconnecting(name);
+            return self.send(client, FromDaemon::Error { message });
+        }
+        for event in chat.close(&dir, vec![item]) {
+            self.send_viewers(id, viewer_message(id, event));
+        }
         self.refresh(id);
         self.publish();
     }
@@ -2005,16 +2066,7 @@ impl Daemon {
             }
             let items = events.iter().any(|e| matches!(e, chat::Event::Item(_)));
             for event in events {
-                let session = id.to_string();
-                let msg = match event {
-                    chat::Event::Item(item) => FromDaemon::Item { id: session, item },
-                    chat::Event::Delta { item_id, text } => FromDaemon::ItemDelta {
-                        id: session,
-                        item_id,
-                        text,
-                    },
-                };
-                self.send_viewers(id, msg);
+                self.send_viewers(id, viewer_message(id, event));
             }
             if items {
                 self.refresh(id);

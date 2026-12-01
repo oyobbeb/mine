@@ -5,6 +5,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Answered, Ask, Body, Content, Item, Line, Priority, Status, TOOL_OUTPUT_MAX, Transcript, With,
+    answer_of, open_request,
 };
 use crate::hooks::ask_summary;
 
@@ -434,25 +435,12 @@ pub fn control_line(request_id: &str, control: &Control) -> Vec<u8> {
 /// The `control_response` that answers an open request, and how the item records it. `None` if `item` isn't an open
 /// request. A deny says `Keep planning` to a plan and `Denied from mine` to anything else.
 pub fn answer(item: &Item, allow: bool, with: Option<&With>) -> Option<(Vec<u8>, Answered)> {
+    open_request(item)?;
     let (rid, input, deny) = match &item.body {
-        Body::Approval {
-            rid,
-            input,
-            answer: None,
-            ..
+        Body::Approval { rid, input, .. } | Body::Question { rid, input, .. } => {
+            (rid, input, "Denied from mine")
         }
-        | Body::Question {
-            rid,
-            input,
-            answer: None,
-            ..
-        } => (rid, input, "Denied from mine"),
-        Body::Plan {
-            rid,
-            input,
-            answer: None,
-            ..
-        } => (rid, input, "Keep planning"),
+        Body::Plan { rid, input, .. } => (rid, input, "Keep planning"),
         _ => return None,
     };
     let (response, answered) = if allow {
@@ -548,15 +536,6 @@ fn close(i: &Item, tools: bool) -> Option<Out> {
         _ => return None,
     }
     Some(Out::Item(it))
-}
-
-fn answer_of(body: &mut Body) -> Option<&mut Option<Answered>> {
-    match body {
-        Body::Approval { answer, .. }
-        | Body::Question { answer, .. }
-        | Body::Plan { answer, .. } => Some(answer),
-        _ => None,
-    }
 }
 
 /// A tool result's text: a string, or its text blocks joined.

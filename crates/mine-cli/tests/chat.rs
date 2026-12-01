@@ -5,13 +5,15 @@ mod common;
 
 use std::collections::HashSet;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 
 use common::*;
-use mine_core::chat::{Body, Content, Item};
+use mine_core::chat::{Answered, Body, Content, Item, With, open_request};
+use mine_core::hooks::now_ms;
 use mine_core::paths::State;
-use mine_core::proto::{FromDaemon, HoldOut, ToDaemon, write_msg};
+use mine_core::proto::{Decision, FromDaemon, HoldOut, ToDaemon, write_msg};
 use mine_core::session::{Kind, Meta, NewSession, Restore, SessionInfo, SessionState, View};
 use serde_json::{Value, json};
 
@@ -951,16 +953,410 @@ fn an_unlinked_chat_is_reconnecting() {
     });
     ls(&st);
     let mut c = client(&st);
+    // A message, or an answer, written now would go nowhere.
     send_text(&mut c, &st, "notes", "hi");
-    loop {
-        if let FromDaemon::Error { message } = next(&mut c) {
-            assert_eq!(
-                message,
-                "Couldn't reach notes: it's reconnecting. Open it to try again."
-            );
-            break;
+    answer(&mut c, &st, "notes", 1, true, None);
+    for _ in 0..2 {
+        loop {
+            if let FromDaemon::Error { message } = next(&mut c) {
+                assert_eq!(
+                    message,
+                    "Couldn't reach notes: it's reconnecting. Open it to try again."
+                );
+                break;
+            }
         }
     }
     // Clear away the fake socket so the cleanup step doesn't attach to it.
     fs::remove_file(&sock).unwrap();
+}
+
+fn answered(item: &Item) -> Option<&Answered> {
+    match &item.body {
+        Body::Approval { answer, .. }
+        | Body::Question { answer, .. }
+        | Body::Plan { answer, .. } => answer.as_ref(),
+        _ => None,
+    }
+}
+
+/// Creates chat `name`, attaches `c` to it, sends a message, and reads until a request is open. Returns its item.
+fn ask(c: &mut Client, st: &St, name: &str) -> Item {
+    new_chat(c, st, name);
+    attach_chat(c, st, name);
+    send_text(c, st, name, "go");
+    let seen = read_until(
+        c,
+        |seen| matches!(seen.last(), Some(Seen::Item(i)) if open_request(i).is_some()),
+    );
+    match seen.into_iter().last() {
+        Some(Seen::Item(item)) => item,
+        _ => unreachable!("read until an item"),
+    }
+}
+
+fn answer(c: &mut Client, st: &St, name: &str, request: u64, allow: bool, with: Option<With>) {
+    c.send(&ToDaemon::Answer {
+        id: st.id(name),
+        request,
+        allow,
+        with,
+    });
+}
+
+/// The `control_response` lines the fake read, once there are at least `n`.
+fn responses(f: &Fake, name: &str, n: usize) -> Vec<Value> {
+    let read = || {
+        let stdin = f.stdin(name).into_iter();
+        stdin
+            .filter(|v| v["type"] == "control_response")
+            .collect::<Vec<_>>()
+    };
+    wait_until(|| read().len() >= n);
+    read()
+}
+
+/// The session as the list shows it now. A subscribed client could get an earlier change first; this one gets only the
+/// answer to its `List`.
+fn listed(st: &St, name: &str) -> SessionInfo {
+    let (_, sessions) = until_list(&mut client(st));
+    let id = st.id(name);
+    sessions.into_iter().find(|s| s.meta.id == id).unwrap()
+}
+
+/// The request id of a fixture's first `can_use_tool` request.
+fn first_rid(name: &str) -> String {
+    let text = fixture(name);
+    let line = text
+        .lines()
+        .find(|l| l.contains(r#""subtype":"can_use_tool""#))
+        .unwrap();
+    let v: Value = serde_json::from_str(line).unwrap();
+    v["request_id"].as_str().unwrap().into()
+}
+
+/// A [`Fake`] whose notifications land in `calls` in the returned folder: a fake `MINE_NOTIFY` appends each call's
+/// arguments as one line, as in `tests/daemon.rs`.
+fn fake_notify(fixtures: &Path) -> (Fake, tempfile::TempDir) {
+    let bin = tmp();
+    let script = bin.path().join("notify");
+    let calls = bin.path().join("calls");
+    let text = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\n",
+        calls.display()
+    );
+    fs::write(&script, text).unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (
+        fake_env(fixtures, vec![("MINE_NOTIFY", script.into())]),
+        bin,
+    )
+}
+
+fn notify_calls(bin: &tempfile::TempDir) -> Vec<String> {
+    let text = fs::read_to_string(bin.path().join("calls")).unwrap_or_default();
+    text.lines().map(Into::into).collect()
+}
+
+#[test]
+fn chat_approval_raises_pending_and_allow_answers_it() {
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let asked = ask(&mut c, st, "approval");
+    let request = open_request(&asked).unwrap();
+    let info = listed(st, "approval");
+    assert_eq!(info.state, SessionState::Approval);
+    let waiting = info.waiting.unwrap_or_default();
+    assert!(waiting.starts_with("Allow Write("), "{waiting}");
+    assert_eq!(info.pending.map(|p| p.request), Some(request));
+
+    answer(&mut c, st, "approval", request, true, None);
+    // The card shows the answer, and the turn goes on to its `result`.
+    let seen = read_turns(&mut c, 1);
+    assert!(
+        seen.iter().any(|s| matches!(s, Seen::Item(i)
+            if i.id == asked.id && answered(i) == Some(&Answered::Allowed))),
+        "{seen:?}"
+    );
+    let sent = responses(&f, "approval", 1);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let response = &sent[0]["response"];
+    assert_eq!(response["request_id"], first_rid("approval").as_str());
+    assert_eq!(response["response"]["behavior"], "allow");
+}
+
+#[test]
+fn always_allow_sends_the_suggestion() {
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let asked = ask(&mut c, st, "approval");
+    let Body::Approval {
+        request,
+        suggestions: Some(suggestions),
+        ..
+    } = &asked.body
+    else {
+        panic!("{asked:?}");
+    };
+    answer(&mut c, st, "approval", *request, true, Some(With::Always));
+    let sent = responses(&f, "approval", 1);
+    assert_eq!(
+        sent[0]["response"]["response"]["updatedPermissions"],
+        *suggestions
+    );
+}
+
+#[test]
+fn question_answer_carries_the_choice() {
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let asked = ask(&mut c, st, "question");
+    let info = listed(st, "question");
+    assert_eq!(info.state, SessionState::Approval);
+    // Allow/Deny can't answer a question, so the list holds no pending request.
+    assert_eq!(info.pending, None);
+    assert_eq!(info.waiting.as_deref(), Some("Do you prefer red or blue?"));
+    let request = open_request(&asked).unwrap();
+    let with = With::Answers(vec!["Blue".into()]);
+    answer(&mut c, st, "question", request, true, Some(with));
+    let sent = responses(&f, "question", 1);
+    assert_eq!(
+        sent[0]["response"]["response"]["updatedInput"]["answers"],
+        json!({"Do you prefer red or blue?": "Blue"})
+    );
+}
+
+#[test]
+fn plan_keep_planning_denies() {
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let asked = ask(&mut c, st, "plan");
+    assert!(matches!(asked.body, Body::Plan { .. }), "{asked:?}");
+    answer(
+        &mut c,
+        st,
+        "plan",
+        open_request(&asked).unwrap(),
+        false,
+        None,
+    );
+    let sent = responses(&f, "plan", 1);
+    assert_eq!(
+        sent[0]["response"]["response"],
+        json!({"behavior": "deny", "message": "Keep planning"})
+    );
+}
+
+#[test]
+fn second_chat_answer_is_ignored() {
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let request = open_request(&ask(&mut c, st, "approval")).unwrap();
+    answer(&mut c, st, "approval", request, true, None);
+    answer(&mut c, st, "approval", request, false, None);
+    // Handled in order: once this reaches stdin, both answers were handled.
+    c.send(&ToDaemon::Interrupt {
+        id: st.id("approval"),
+    });
+    wait_until(|| (f.stdin("approval").iter()).any(|v| v["type"] == "control_request"));
+    let sent = responses(&f, "approval", 1);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(sent[0]["response"]["response"]["behavior"], "allow");
+}
+
+#[test]
+fn cancel_request_clears_approval() {
+    // `approval` up to its request, which the CLI then takes back.
+    let mut text = cut("approval", 15);
+    assert!(text.ends_with("}}\n") && text.contains("can_use_tool"));
+    let cancel = json!({"type": "control_cancel_request", "request_id": first_rid("approval")});
+    text += &format!("{cancel}\n");
+    let fx = fixtures_with(&[("cancel", &text)]);
+    let f = fake(fx.path());
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let asked = ask(&mut c, st, "cancel");
+    read_until(&mut c, |seen| {
+        seen.iter().any(|s| {
+            matches!(s, Seen::Item(i)
+            if i.id == asked.id && answered(i) == Some(&Answered::Cancelled))
+        })
+    });
+    let info = listed(st, "cancel");
+    assert_ne!(info.state, SessionState::Approval);
+    assert_eq!((info.waiting, info.pending), (None, None));
+}
+
+#[test]
+fn chat_approval_notifies_once_when_nobody_watches() {
+    let fx = fixtures_with(&[
+        ("seen", &fixture("approval")),
+        ("unseen", &fixture("approval")),
+    ]);
+    let (f, bin) = fake_notify(fx.path());
+    let st = &f.st;
+    ls(st);
+    // `seen` has a present viewer.
+    let mut viewer = client(st);
+    viewer.send(&ToDaemon::Presence {
+        visible: true,
+        last_input_ms: now_ms(),
+        viewing: Some(st.id("seen")),
+    });
+    until_list(&mut viewer);
+    let mut c = chat_client(st);
+    ask(&mut c, st, "seen");
+    assert_eq!(listed(st, "seen").state, SessionState::Approval);
+    // Nobody watches `unseen`. Its notification comes after any `seen` would have started.
+    let request = open_request(&ask(&mut c, st, "unseen")).unwrap();
+    wait_until(|| !notify_calls(&bin).is_empty());
+    let calls = notify_calls(&bin);
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    let folder = st.project.file_name().unwrap().to_string_lossy();
+    assert!(
+        calls[0].starts_with(r#"-e display notification "Allow Write("#),
+        "{calls:?}"
+    );
+    assert!(
+        calls[0].ends_with(&format!(r#"subtitle "{folder}/unseen""#)),
+        "{calls:?}"
+    );
+    // Rereading the list, the answer and the turn's end pop nothing more.
+    until_list(&mut c);
+    answer(&mut c, st, "unseen", request, true, None);
+    read_turns(&mut c, 1);
+    assert_eq!(notify_calls(&bin).len(), 1);
+}
+
+#[test]
+fn chat_approval_survives_daemon_restart() {
+    let (f, bin) = fake_notify(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let asked = ask(&mut c, st, "approval");
+    let request = open_request(&asked).unwrap();
+    wait_until(|| notify_calls(&bin).len() == 1);
+
+    kill_daemon(st);
+    ls(st); // Starts the daemon again.
+    let mut c = chat_client(st);
+    let info = listed(st, "approval");
+    assert_eq!(info.state, SessionState::Approval);
+    assert_eq!(info.pending.map(|p| p.request), Some(request));
+    attach_chat(&mut c, st, "approval");
+    answer(&mut c, st, "approval", request, true, None);
+    // The same claude, not a relaunch, gets it and finishes its turn.
+    read_turns(&mut c, 1);
+    let sent = responses(&f, "approval", 1);
+    assert_eq!(
+        sent[0]["response"]["request_id"],
+        first_rid("approval").as_str()
+    );
+    assert_eq!(f.argv("approval").lines().count(), 1);
+    assert_eq!(notify_calls(&bin).len(), 1);
+
+    // The answer survives a restart too (review M3).
+    kill_daemon(st);
+    ls(st);
+    let mut c = chat_client(st);
+    let items = attach_chat(&mut c, st, "approval");
+    let card = items.iter().find(|i| i.id == asked.id).unwrap();
+    assert_eq!(answered(card), Some(&Answered::Allowed), "{items:#?}");
+    assert_ne!(listed(st, "approval").state, SessionState::Approval);
+}
+
+#[test]
+fn exit_cancels_open_requests() {
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    let asked = ask(&mut c, st, "approval");
+    // Claude exits with the request open. (`kill_holder` would take the holder's one connection from the daemon.)
+    // Settled once, before the turn's end, and not again after a restart.
+    let cancelled = |items: &[Item]| {
+        let item = items.iter().position(|i| i.id == asked.id).unwrap();
+        assert_eq!(
+            answered(&items[item]),
+            Some(&Answered::Cancelled),
+            "{items:#?}"
+        );
+        assert_eq!(count(items, interrupted), 1, "{items:#?}");
+        assert!(interrupted(&items.last().unwrap().body), "{items:#?}");
+    };
+    cancelled(&end_and_settle(&f, &mut c, "approval"));
+    let info = listed(st, "approval");
+    assert_eq!((info.state, info.pending), (SessionState::Ended, None));
+    let (items, state) = restart_and_resume(&f, "approval");
+    cancelled(&items);
+    assert_ne!(state, SessionState::Approval);
+}
+
+#[test]
+fn chat_session_ask_passes() {
+    // A chat launch carries no hook, so this is a stale one's: Claude's own stream asks instead.
+    let st = state();
+    let id = seed_chat(&st, "notes", None);
+    ls(&st);
+    let mut hook = client(&st);
+    hook.send(&ToDaemon::Ask {
+        id,
+        tool: "Write".into(),
+        summary: "Write(out.txt)".into(),
+    });
+    // A held Ask would get no reply until ASK_TIMEOUT, so `next` would time out first.
+    loop {
+        if let FromDaemon::AskReply { decision } = next(&mut hook) {
+            assert_eq!(decision, Decision::Pass);
+            break;
+        }
+    }
+}
+
+#[test]
+fn a_row_names_the_request_its_allow_answers() {
+    // Review I1: a question and an approval open at once. Allow/Deny can only answer the approval, so the row shows it.
+    let request = |name| {
+        let text = fixture(name);
+        let line = text.lines().find(|l| l.contains("can_use_tool")).unwrap();
+        format!("{line}\n")
+    };
+    let text = format!("#wait\n{}{}", request("question"), request("approval"));
+    let fx = fixtures_with(&[("both", &text)]);
+    let f = fake(fx.path());
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    ask(&mut c, st, "both");
+    read_until(
+        &mut c,
+        |seen| matches!(seen.last(), Some(Seen::Item(i)) if open_request(i).is_some()),
+    );
+    let info = listed(st, "both");
+    let pending = info.pending.unwrap();
+    assert!(pending.summary.starts_with("Write("), "{pending:?}");
+    assert_eq!(info.waiting, Some(format!("Allow {}?", pending.summary)));
+    answer(&mut c, st, "both", pending.request, true, None);
+    let sent = responses(&f, "both", 1);
+    assert_eq!(
+        sent[0]["response"]["request_id"],
+        first_rid("approval").as_str()
+    );
+    // The question is left, which Allow/Deny can't answer.
+    let info = listed(st, "both");
+    assert_eq!(info.state, SessionState::Approval);
+    assert_eq!(info.pending, None);
+    assert_eq!(info.waiting.as_deref(), Some("Do you prefer red or blue?"));
 }

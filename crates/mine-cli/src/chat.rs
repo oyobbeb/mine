@@ -14,7 +14,8 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use mine_core::chat::claude::{self, Control, Out};
 use mine_core::chat::{
-    self as core, Body, Content, Item, Line, Lines, Priority, Status, Transcript, store,
+    self as core, Answered, Body, Content, Item, Line, Lines, Priority, Status, Transcript, With,
+    store,
 };
 use mine_core::hooks::now_ms;
 use mine_core::session::{ChatInfo, Meta, PendingAsk, SessionState};
@@ -223,6 +224,30 @@ impl Chat {
         line
     }
 
+    /// The user's answer to open request `request` ([`claude::answer`]): the `control_response` line for stdin, and the
+    /// request's item with its answer, for [`Chat::close`] once the line is on its way. A record lost after the line leaves
+    /// the card open, and answering again is harmless. `None` if no request `request` is open.
+    pub fn answer(
+        &self,
+        request: u64,
+        allow: bool,
+        with: Option<&With>,
+    ) -> Option<(Vec<u8>, Item)> {
+        let mut items = self.transcript.items().iter();
+        let item = items.find(|i| core::open_request(i) == Some(request))?;
+        let (line, how) = claude::answer(item, allow, with)?;
+        Some((line, answered(item, how)))
+    }
+
+    /// Every open request becomes Cancelled: nothing can answer it any more.
+    pub fn cancel_open(&mut self, dir: &Path) -> Vec<Event> {
+        let items = (self.transcript.items().iter())
+            .filter(|i| core::open_request(i).is_some())
+            .map(|i| answered(i, Answered::Cancelled))
+            .collect();
+        self.close(dir, items)
+    }
+
     pub fn info(&self) -> ChatInfo {
         self.info.clone()
     }
@@ -240,11 +265,13 @@ impl Chat {
         }
     }
 
-    /// The child is gone, so its turn is over (ruling T4-R2). Each message still queued is shown as taken, with a Note that it
-    /// wasn't sent, and a turn cut off is closed: open text finishes, a running tool fails, and an interrupted TurnEnd follows.
-    /// It's one record at the boundary. Settling again, or after a restart, finds nothing left to do.
+    /// The child is gone, so its turn is over (ruling T4-R2). Its open requests are cancelled ([`Chat::cancel_open`]). Each
+    /// message still queued is shown as taken, with a Note that it wasn't sent, and a turn cut off is closed: open text
+    /// finishes, a running tool fails, and an interrupted TurnEnd follows. Settling again, or after a restart, finds nothing
+    /// left to do.
     pub fn settle(&mut self, dir: &Path) -> Vec<Event> {
         self.turn_open = false;
+        let mut events = self.cancel_open(dir);
         let mut items = Vec::new();
         let queued: Vec<Item> = (self.transcript.items().iter())
             .filter(|i| matches!(i.body, Body::User { queued: true, .. }))
@@ -283,6 +310,16 @@ impl Chat {
             };
             items.push(self.apply(end));
         }
+        if !items.is_empty() {
+            self.record(dir, self.lines.boundary(), &items);
+        }
+        events.extend(items.into_iter().map(Event::Item));
+        events
+    }
+
+    /// Applies answered requests and records them at the boundary.
+    pub fn close(&mut self, dir: &Path, items: Vec<Item>) -> Vec<Event> {
+        let items: Vec<Item> = items.into_iter().map(|i| self.apply(i)).collect();
         if !items.is_empty() {
             self.record(dir, self.lines.boundary(), &items);
         }
@@ -364,6 +401,15 @@ fn ended(i: &Item) -> Option<Item> {
         _ => return None,
     }
     Some(it)
+}
+
+/// A request's item with its answer.
+fn answered(i: &Item, how: Answered) -> Item {
+    let mut it = i.clone();
+    if let Some(answer) = core::answer_of(&mut it.body) {
+        *answer = Some(how);
+    }
+    it
 }
 
 /// A Note on `line`, with the id the adapter gives a line's own Note.
