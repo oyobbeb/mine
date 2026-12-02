@@ -154,8 +154,13 @@ pub fn order(groups: &[Group]) -> Vec<usize> {
 pub const NEW_USAGE: &str = "<profile|shell> <name> [model]";
 
 /// Turns `"<profile|shell> <name> [model]"` into a new session spec. The kind comes from the profile; `profiles` is the list to
-/// pick from, and the daemon checks the id again when it starts the session.
-pub fn parse_new(input: &str, project: &Path, profiles: &[ProfileInfo]) -> Result<NewSession> {
+/// pick from, and the daemon checks the id again when it starts the session. Claude opens as a chat unless `terminal`.
+pub fn parse_new(
+    input: &str,
+    project: &Path,
+    profiles: &[ProfileInfo],
+    terminal: bool,
+) -> Result<NewSession> {
     let tokens: Vec<&str> = input.split_whitespace().collect();
     let Some(&first) = tokens.first() else {
         bail!("Usage: {NEW_USAGE}");
@@ -184,7 +189,7 @@ pub fn parse_new(input: &str, project: &Path, profiles: &[ProfileInfo]) -> Resul
         kind,
         account,
         model,
-        view: View::Terminal,
+        view: View::of(kind, terminal),
     })
 }
 
@@ -371,7 +376,7 @@ mod tests {
     }
 
     fn parse(text: &str) -> Result<NewSession> {
-        parse_new(text, Path::new("/p"), &profiles())
+        parse_new(text, Path::new("/p"), &profiles(), false)
     }
 
     #[test]
@@ -391,8 +396,8 @@ mod tests {
         let e = parse("nope x").unwrap_err();
         assert!(e.to_string().contains("Unknown profile: nope"), "{e}");
         // Only the given profiles exist: without a list, only shell can be started.
-        assert!(parse_new("claude-a x", Path::new("/p"), &[]).is_err());
-        assert!(parse_new("shell x", Path::new("/p"), &[]).is_ok());
+        assert!(parse_new("claude-a x", Path::new("/p"), &[], false).is_err());
+        assert!(parse_new("shell x", Path::new("/p"), &[], false).is_ok());
     }
 
     #[test]

@@ -71,6 +71,8 @@ const NOT_CONNECTED: &str =
 /// The text shown when the close confirmation is answered with no connection. The session is kept.
 const CLOSE_OFFLINE: &str =
     "Can't close the session while disconnected from the daemon. Try again once it reconnects.";
+/// The text shown when the Open in terminal confirmation is answered with no connection. The chat is kept.
+const OPEN_OFFLINE: &str = "Can't open the session in a terminal while disconnected from the daemon. Try again once it reconnects.";
 
 /// A logged-in profile as the daemon sends it. The chip is the label's first letter, uppercased.
 #[cfg(test)]
@@ -128,10 +130,14 @@ pub struct Model {
     pub launcher: bool,
     /// The launcher's `n` input box is open.
     pub typing: bool,
+    /// The launcher's `t`: the next Claude session it starts opens in a terminal, not as a chat. Reset when the launcher closes.
+    pub launch_terminal: bool,
     /// The session that was sent `New` and is waiting for the answer. It attaches when it appears in the list.
     pub pending: Option<Pending>,
     /// The session id the close confirmation dialog was shown for.
     pub closing: Option<String>,
+    /// The chat session id the Open in terminal confirmation dialog was shown for.
+    pub opening: Option<String>,
     /// An error from the daemon or an input error. Shown at the bottom of the center and cleared on the next action.
     pub message: Option<String>,
     /// The terminal pane size (columns, rows). Known once the pane is first drawn ([`Model::set_grid`]). `Attach` and `Resize` carry it.
@@ -179,8 +185,10 @@ impl Model {
             registered: Vec::new(),
             launcher: false,
             typing: false,
+            launch_terminal: false,
             pending: None,
             closing: None,
+            opening: None,
             message: None,
             grid: None,
             screen: None,
@@ -288,8 +296,18 @@ impl Model {
             LinkEvent::Msg(FromDaemon::Sessions { sessions }) => {
                 // The daemon announces only when the list changed (publish). A list that didn't change is the answer to a request this app made.
                 let unchanged = sessions == self.sessions;
+                let was_chat = self.chat_attached();
                 self.sessions = sessions;
                 self.listed = true;
+                // Opened in a terminal: the same id now wants a screen, not a conversation. Let it go and attach again.
+                if let Some(id) = self
+                    .attached
+                    .clone()
+                    .filter(|_| self.chat_attached() != was_chat)
+                {
+                    self.detach();
+                    self.attached = Some(id);
+                }
                 self.on_sessions(unchanged)
             }
             LinkEvent::Msg(FromDaemon::Error { message }) => {
@@ -364,10 +382,11 @@ impl Model {
     /// away, the daemon leaves no session and answers success. Drop that wait and report it. A list that did change may have
     /// come from other sessions while creating, so keep waiting ([`PENDING_TIMEOUT`] backs this up).
     fn on_sessions(&mut self, unchanged: bool) -> Vec<Effect> {
-        // A closed session's draft goes with it.
+        // A closed session's draft goes with it, and so does one opened in a terminal.
         let sessions = &self.sessions;
-        self.drafts
-            .retain(|id, _| sessions.iter().any(|s| s.meta.id == *id));
+        self.drafts.retain(|id, _| {
+            (sessions.iter()).any(|s| s.meta.id == *id && s.meta.view == View::Chat)
+        });
         if let Some(p) = &self.pending {
             let found = self
                 .sessions
@@ -440,6 +459,7 @@ impl Model {
     /// when reattaching, after the first list.
     pub fn attach(&mut self, id: &str) -> Vec<Effect> {
         self.launcher = false;
+        self.launch_terminal = false;
         self.typing = false;
         self.message = None;
         if self.is_attached(id) {
@@ -581,7 +601,8 @@ impl Model {
         }
         let project = self.project().to_path_buf();
         let name = launch::next_name(&self.sessions, &project);
-        match launch::new_session(&choice, &name, &project, &self.profiles) {
+        let terminal = self.launch_terminal;
+        match launch::new_session(&choice, &name, &project, &self.profiles, terminal) {
             Some(spec) => self.create(spec),
             None => Vec::new(),
         }
@@ -594,7 +615,7 @@ impl Model {
             self.message = Some(NOT_CONNECTED.into());
             return Vec::new();
         }
-        let spec = view::parse_new(text, self.project(), &self.profiles)
+        let spec = view::parse_new(text, self.project(), &self.profiles, self.launch_terminal)
             .map_err(|e| format!("{e:#}"))
             .and_then(
                 |spec| match launch::refusal(spec.account.as_deref(), &self.profiles) {
@@ -639,12 +660,13 @@ impl Model {
             self.typing = false;
         } else if self.attached.is_some() {
             self.launcher = false;
+            self.launch_terminal = false;
         }
     }
 
     /// ⌘W. If it is a launcher opened over an attached session, closes only that. If a session is attached, starts the close confirmation.
     pub fn close(&mut self) -> Close {
-        if self.closing.is_some() {
+        if self.closing.is_some() || self.opening.is_some() {
             return Close::Nothing;
         }
         let Some(id) = self.attached.clone() else {
@@ -652,6 +674,7 @@ impl Model {
         };
         if self.launcher {
             self.launcher = false;
+            self.launch_terminal = false;
             self.typing = false;
             return Close::Launcher;
         }
@@ -688,6 +711,32 @@ impl Model {
                 Vec::new()
             }
             Some(id) if yes => vec![Effect::Send(ToDaemon::Kill { id })],
+            _ => Vec::new(),
+        }
+    }
+
+    /// "Open in terminal" on the attached chat session: starts its confirmation, as ⌘W does, and returns the session's name for the
+    /// dialog. `None` (nothing to ask) unless a chat session is attached and no dialog is showing.
+    pub fn open_in_terminal(&mut self) -> Option<String> {
+        if self.closing.is_some() || self.opening.is_some() || !self.chat_attached() {
+            return None;
+        }
+        let s = self.session(self.attached.as_deref()?)?;
+        let name = s.meta.name.clone();
+        self.opening = Some(s.meta.id.clone());
+        Some(name)
+    }
+
+    /// The answer of the Open in terminal confirmation. If `yes`, sends `OpenInTerminal` for the session it was asked about; the
+    /// daemon keeps its id, so the list then shows it as a terminal and it attaches again (`on_link`). With no connection the link
+    /// would drop it, so it keeps the chat and says so.
+    pub fn confirm_open_in_terminal(&mut self, yes: bool) -> Vec<Effect> {
+        match self.opening.take() {
+            Some(_) if yes && !self.connected => {
+                self.message = Some(OPEN_OFFLINE.into());
+                Vec::new()
+            }
+            Some(id) if yes => vec![Effect::Send(ToDaemon::OpenInTerminal { id })],
             _ => Vec::new(),
         }
     }
@@ -1323,7 +1372,12 @@ pub(crate) mod tests {
                 kind,
                 account: account.map(str::to_string),
                 model: None,
-                view: View::Terminal,
+                // The launchers open Claude as a chat.
+                view: if kind == Kind::Claude {
+                    View::Chat
+                } else {
+                    View::Terminal
+                },
             },
         })
     }
@@ -2352,5 +2406,106 @@ pub(crate) mod tests {
         // Closed: c2 leaves the list, and its draft goes with it.
         listed(&mut m, vec![chat_row("c1")]);
         assert!(m.drafts.is_empty());
+    }
+
+    #[test]
+    fn t_toggles_terminal_for_the_next_pick() {
+        let key = |source: &str| gpui::Keystroke::parse(source).unwrap();
+        assert!(crate::launcher::toggles_terminal(&key("t")));
+        for other in ["shift-t", "cmd-t", "ctrl-t", "y", "1"] {
+            assert!(!crate::launcher::toggles_terminal(&key(other)), "{other}");
+        }
+        let mut m = attached_t1();
+        m.new_task();
+        assert!(!m.launch_terminal);
+        m.launch_terminal ^= true; // t
+        let one = crate::launcher::choice_of_key(&key("1"), &m.profiles).unwrap();
+        let mut terminal = new_msg("/p", "t2", Kind::Claude, Some("claude-a"));
+        if let Effect::Send(ToDaemon::New { spec }) = &mut terminal {
+            spec.view = View::Terminal;
+        }
+        assert_eq!(m.launch(one.clone()), [terminal]);
+        // t2 shows up and is attached, which closes the launcher and resets the toggle: the next pick is a chat again.
+        let t2 = s("/p", "t2", SessionState::Idle);
+        listed(&mut m, vec![s("/p", "t1", SessionState::Idle), t2]);
+        assert!(!m.launch_terminal);
+        m.new_task();
+        assert_eq!(
+            m.launch(one),
+            [new_msg("/p", "t3", Kind::Claude, Some("claude-a"))]
+        );
+        // Esc and ⌘W close a launcher over a session, and reset it too. The typed form follows it.
+        let closes: [fn(&mut Model); 2] = [Model::dismiss, |m| {
+            m.close();
+        }];
+        for close in closes {
+            let mut m = attached_t1();
+            m.new_task();
+            m.launch_terminal = true;
+            close(&mut m);
+            assert!(!m.launcher && !m.launch_terminal);
+        }
+        let mut m = connected("/p");
+        m.launch_terminal = true;
+        let Effect::Send(ToDaemon::New { spec }) = &m.submit_typed("claude-b x")[0] else {
+            panic!();
+        };
+        assert_eq!(spec.view, View::Terminal);
+    }
+
+    #[test]
+    fn open_in_terminal_confirms_then_sends() {
+        let mut m = chatting(Vec::new());
+        assert_eq!(m.open_in_terminal().as_deref(), Some("c1"));
+        // While the prompt is up, neither it nor the close prompt opens again.
+        assert_eq!(m.open_in_terminal(), None);
+        assert_eq!(m.close(), Close::Nothing);
+        // Cancel sends nothing.
+        assert!(m.confirm_open_in_terminal(false).is_empty());
+        assert_eq!(m.open_in_terminal().as_deref(), Some("c1"));
+        assert_eq!(
+            m.confirm_open_in_terminal(true),
+            [Effect::Send(ToDaemon::OpenInTerminal { id: "k-c1".into() })]
+        );
+        assert!(m.confirm_open_in_terminal(true).is_empty());
+        // With no connection the link would drop it, so it keeps the chat and says so.
+        m.open_in_terminal();
+        m.on_link(LinkEvent::Disconnected("gone".into()));
+        assert!(m.confirm_open_in_terminal(true).is_empty());
+        assert_eq!(m.message.as_deref(), Some(OPEN_OFFLINE));
+        // Only a chat session opens in a terminal.
+        assert_eq!(attached_t1().open_in_terminal(), None);
+    }
+
+    #[test]
+    fn view_change_reattaches() {
+        let mut m = chatting(vec![note("a")]);
+        m.set_grid(GRID.0, GRID.1);
+        m.keep_draft("k-c2", draft("later"));
+        // While its holder ends, the chat stays in the list, ended: nothing to do.
+        let mut ended = chat_row("c1");
+        (ended.state, ended.alive) = (SessionState::Ended, false);
+        assert!(listed(&mut m, vec![ended, chat_row("c2")]).is_empty());
+        assert!(m.chat.is_some());
+        // Then the same id is a terminal: the conversation goes, and it attaches again for a screen.
+        let terminal = |name| {
+            let mut row = chat_row(name);
+            row.meta.view = View::Terminal;
+            row
+        };
+        assert_eq!(
+            listed(&mut m, vec![terminal("c1"), terminal("c2")]),
+            [attach_msg("k-c1")]
+        );
+        assert_eq!(m.attached.as_deref(), Some("k-c1"));
+        assert!(m.chat.is_none() && !m.chat_attached());
+        // c2 went to a terminal too: its draft has nowhere to go.
+        assert!(m.drafts.is_empty());
+        // The terminal's Snapshot fills the screen as for any terminal session.
+        m.on_link(LinkEvent::Msg(FromDaemon::Snapshot {
+            id: "k-c1".into(),
+            data: b"$ ".to_vec(),
+        }));
+        assert!(m.screen.is_some());
     }
 }

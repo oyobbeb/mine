@@ -101,13 +101,20 @@ pub fn next_name(sessions: &[SessionInfo], project: &Path) -> String {
     }
 }
 
+/// Under the launcher rows: why a Claude session would open in a terminal instead of as a chat.
+pub const CHAT_HINT: &str =
+    "Chat can't run agent teams or terminal commands like /login. Press t to open in a terminal.";
+
 /// The spec of the new session a picked row creates. `Typed` opens input rather than being a spec, and a profile that has left
 /// `profiles` since the row was drawn starts nothing, so both are `None`. The daemon checks the profile id again when it starts the session.
+///
+/// Claude opens as a chat unless `terminal` (the launcher's `t`); Codex and shell are always terminals.
 pub fn new_session(
     choice: &Choice,
     name: &str,
     project: &Path,
     profiles: &[ProfileInfo],
+    terminal: bool,
 ) -> Option<NewSession> {
     let (kind, account) = match choice {
         Choice::Profile(id) => (profile(profiles, id)?.kind.into(), Some(id.clone())),
@@ -120,7 +127,7 @@ pub fn new_session(
         kind,
         account,
         model: None,
-        view: View::Terminal,
+        view: View::of(kind, terminal),
     })
 }
 
@@ -318,7 +325,7 @@ mod tests {
     #[test]
     fn choices_become_new_session_specs() {
         let list = three();
-        let spec = |c: Choice| new_session(&c, "t4", Path::new("/p"), &list);
+        let spec = |c: Choice| new_session(&c, "t4", Path::new("/p"), &list, false);
         let got = |c| {
             let s = spec(c).unwrap();
             (s.kind, s.account, s.name, s.model, s.project)
@@ -347,6 +354,37 @@ mod tests {
         assert!(spec(Choice::Typed).is_none());
         // A profile that left the list since it was drawn starts nothing.
         assert!(spec(profile_choice("gone")).is_none());
+    }
+
+    #[test]
+    fn claude_opens_as_chat_unless_t() {
+        let list = three();
+        let view = |c: Choice, terminal| {
+            new_session(&c, "t1", Path::new("/p"), &list, terminal)
+                .unwrap()
+                .view
+        };
+        assert_eq!(view(profile_choice("team"), false), View::Chat);
+        assert_eq!(view(profile_choice("team"), true), View::Terminal);
+        // Codex and shell are always terminals.
+        for terminal in [false, true] {
+            assert_eq!(view(profile_choice("codex"), terminal), View::Terminal);
+            assert_eq!(view(Choice::Shell, terminal), View::Terminal);
+        }
+        // The typed form follows the same flag.
+        let typed = |text, terminal| {
+            crate::view::parse_new(text, Path::new("/p"), &list, terminal)
+                .unwrap()
+                .view
+        };
+        assert_eq!(typed("team x opus", false), View::Chat);
+        assert_eq!(typed("team x opus", true), View::Terminal);
+        assert_eq!(typed("codex x", false), View::Terminal);
+        assert_eq!(typed("shell x", false), View::Terminal);
+        assert_eq!(
+            CHAT_HINT,
+            "Chat can't run agent teams or terminal commands like /login. Press t to open in a terminal."
+        );
     }
 
     #[test]

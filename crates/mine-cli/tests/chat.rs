@@ -13,7 +13,7 @@ use common::*;
 use mine_core::chat::{Answered, Body, Content, Item, With, open_request};
 use mine_core::hooks::now_ms;
 use mine_core::paths::State;
-use mine_core::proto::{Decision, FromDaemon, HoldOut, ToDaemon, write_msg};
+use mine_core::proto::{Decision, FromDaemon, HOLD_VERSION, HoldOut, ToDaemon, write_msg};
 use mine_core::session::{Kind, Meta, NewSession, Restore, SessionInfo, SessionState, View};
 use serde_json::{Value, json};
 
@@ -822,6 +822,188 @@ fn recreated_chat_starts_empty() {
     new_chat(&mut c, st, "plain");
     assert_eq!(attach_chat(&mut c, st, "plain"), []);
     assert_eq!(fs::read(f.dir("plain").join("raw.jsonl")).unwrap(), b"");
+}
+
+/// Sends `OpenInTerminal` from a client that isn't subscribed. Returns what arrived before the list that answers it (an error is
+/// answered by asking for the list), and that list.
+fn open_in_terminal(st: &St, name: &str) -> (Vec<FromDaemon>, Vec<SessionInfo>) {
+    let mut k = client(st);
+    k.send(&ToDaemon::OpenInTerminal { id: st.id(name) });
+    let mut got = Vec::new();
+    loop {
+        match next(&mut k) {
+            FromDaemon::Sessions { sessions } => return (got, sessions),
+            msg @ FromDaemon::Error { .. } => {
+                got.push(msg);
+                k.send(&ToDaemon::List);
+            }
+            msg => got.push(msg),
+        }
+    }
+}
+
+#[test]
+fn open_in_terminal_continues_with_resume() {
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    new_chat(&mut c, st, "plain");
+    attach_chat(&mut c, st, "plain");
+    send_text(&mut c, st, "plain", "hello");
+    read_turns(&mut c, 1);
+    let pid = fs::read_to_string(f.log.path().join("plain.pid")).unwrap();
+    let pid: i32 = pid.trim().parse().unwrap();
+
+    let (got, sessions) = open_in_terminal(st, "plain");
+    assert_eq!(got, []);
+    assert_eq!(sessions.len(), 1);
+    let s = &sessions[0];
+    assert_eq!(
+        (s.meta.id.as_str(), s.meta.view, s.alive),
+        (st.id("plain").as_str(), View::Terminal, true)
+    );
+    let meta = Meta::load(&f.dir("plain")).unwrap();
+    assert_eq!(
+        (meta.view, meta.resume_id.as_deref(), meta.closed),
+        (View::Terminal, Some(PLAIN_SESSION), false)
+    );
+    // The terminal claude resumes the conversation, with the usual mine hooks, and only once the chat's claude is gone: the chat's
+    // holder reaps it before its connection ends, and the terminal starts after that (review M4).
+    wait_until(|| f.argv("plain").lines().count() == 2);
+    // SAFETY: kill with signal 0 sends nothing; it only checks that the process exists.
+    let chat_claude = unsafe { libc::kill(pid, 0) };
+    assert_eq!(
+        chat_claude, -1,
+        "the chat's claude outlived the terminal's start"
+    );
+    let last = f.argv("plain").lines().last().unwrap().to_string();
+    assert!(!last.split(' ').any(|arg| arg == "-p"), "{last}");
+    assert!(last.starts_with("--settings "), "{last}");
+    assert!(
+        last.ends_with(&format!("--resume {PLAIN_SESSION}")),
+        "{last}"
+    );
+    // A viewer never saw the session leave the list: the same id, so the same tab, goes from chat to terminal.
+    loop {
+        let FromDaemon::Sessions { sessions } = next(&mut c) else {
+            continue;
+        };
+        let s = sessions.iter().find(|s| s.meta.id == st.id("plain"));
+        assert!(s.is_some(), "{sessions:?}");
+        if s.unwrap().meta.view == View::Terminal {
+            break;
+        }
+    }
+}
+
+#[test]
+fn open_in_terminal_before_init_refuses() {
+    // Claude says nothing, so the conversation has no id to resume yet.
+    let fx = fixtures_with(&[("silent", "")]);
+    let f = fake(fx.path());
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    new_chat(&mut c, st, "silent");
+    wait_until(|| !f.argv("silent").is_empty());
+    let (got, sessions) = open_in_terminal(st, "silent");
+    assert_eq!(
+        got,
+        [FromDaemon::Error {
+            message: "Can't open silent in a terminal before its conversation has started.".into()
+        }]
+    );
+    let s = &sessions[0];
+    assert_eq!((s.meta.view, s.alive), (View::Chat, true));
+    assert_ne!(s.state, SessionState::Ended);
+    assert_eq!(f.argv("silent").lines().count(), 1);
+    assert_eq!(Meta::load(&f.dir("silent")).unwrap().view, View::Chat);
+}
+
+#[test]
+fn open_in_terminal_refuses_when_the_profile_is_gone() {
+    // Review M2: the profile is checked before the kill, so the chat keeps running.
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    ls(st);
+    let mut c = chat_client(st);
+    new_chat(&mut c, st, "plain");
+    attach_chat(&mut c, st, "plain");
+    send_text(&mut c, st, "plain", "hello");
+    read_turns(&mut c, 1);
+    // claude-a, the chat's profile, leaves the config.
+    let codex_only = "[profiles.codex]\nkind = \"codex\"\nhome = \"default\"\n";
+    fs::write(st.root.join("config.toml"), codex_only).unwrap();
+    let mut k = client(st);
+    k.send(&ToDaemon::ReloadProfiles);
+    while !matches!(next(&mut k), FromDaemon::Profiles { .. }) {}
+    let (got, sessions) = open_in_terminal(st, "plain");
+    assert_eq!(
+        got,
+        [FromDaemon::Error {
+            message: "Unknown profile: claude-a".into()
+        }]
+    );
+    assert_eq!(
+        (sessions[0].meta.view, sessions[0].alive),
+        (View::Chat, true)
+    );
+    assert_eq!(f.argv("plain").lines().count(), 1);
+}
+
+#[test]
+fn open_in_terminal_never_overlaps_a_holder_that_hasnt_ended() {
+    // Review I1: a holder that ignores Kill outlives KILL_WAIT. Until it ends, neither a retried Open in terminal nor an Attach
+    // may start a second process on the conversation.
+    let f = fake(Path::new(FIXTURES));
+    let st = &f.st;
+    let id = seed_chat(st, "notes", Some("s1"));
+    let paths = State {
+        root: st.root.clone(),
+    };
+    fs::create_dir_all(paths.run_dir()).unwrap();
+    let sock = paths.hold_sock(&id);
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::thread::spawn(move || {
+        let mut open = Vec::new();
+        for conn in listener.incoming().flatten() {
+            let hello = HoldOut::Hello {
+                version: HOLD_VERSION,
+                child_pid: 1,
+                total: 0,
+            };
+            let _ = write_msg(&mut &conn, &hello);
+            let _ = write_msg(&mut &conn, &HoldOut::Output { data: Vec::new() });
+            open.push(conn);
+        }
+    });
+    ls(st);
+    let mut c = client(st);
+    wait_until(|| until_list(&mut c).1[0].alive);
+    let (got, _) = open_in_terminal(st, "notes");
+    assert!(
+        matches!(&got[..], [FromDaemon::Error { message }] if message.starts_with("The holder process didn't exit within")),
+        "{got:?}"
+    );
+    // A retry is refused while that holder lives.
+    let (got, _) = open_in_terminal(st, "notes");
+    assert_eq!(
+        got,
+        [FromDaemon::Error {
+            message: "notes is busy. Try again in a moment.".into()
+        }]
+    );
+    // An Attach shows the ended chat without starting it again.
+    attach_chat(&mut c, st, "notes");
+    let (_, sessions) = until_list(&mut c);
+    assert_eq!(
+        (sessions[0].meta.view, sessions[0].alive),
+        (View::Chat, false)
+    );
+    assert!(!f.log.path().join("notes.argv").exists());
+    // Clear away the fake socket so the cleanup step doesn't attach to it.
+    fs::remove_file(&sock).unwrap();
 }
 
 /// The first `n` lines of a fixture, as a fixture of their own: claude stops there, and the test ends it.

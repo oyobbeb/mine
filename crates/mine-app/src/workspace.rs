@@ -378,7 +378,7 @@ impl Workspace {
     }
 
     /// Launcher keys. Esc closes the input box, or a launcher opened over a session (Esc in the input box bubbles up
-    /// here too). Row-picking keys are accepted only while the input box is closed.
+    /// here too). Row-picking keys and `t` are accepted only while the input box is closed.
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.model.launcher_open() {
             return;
@@ -388,12 +388,55 @@ impl Workspace {
             self.model.dismiss();
             self.changed(window, cx);
             cx.stop_propagation();
+        } else if !self.model.typing && launcher::toggles_terminal(key) {
+            self.model.launch_terminal ^= true;
+            cx.notify();
+            cx.stop_propagation();
         } else if !self.model.typing
             && let Some(choice) = launcher::choice_of_key(key, &self.model.profiles)
         {
             self.launch(choice, window, cx);
             cx.stop_propagation();
         }
+    }
+
+    /// "Open in terminal" on the attached chat session: asks first, like ⌘W, and passes the answer to the model.
+    pub(crate) fn open_in_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(name) = self.model.open_in_terminal() {
+            let title = format!("Open {name} in a terminal?");
+            let detail = "The conversation continues in a terminal, and this chat closes.";
+            self.confirm(
+                &title,
+                detail,
+                "Open in terminal",
+                Model::confirm_open_in_terminal,
+                window,
+                cx,
+            );
+        }
+    }
+
+    /// Shows a confirmation dialog whose buttons are Cancel (the default) and `yes`, and passes the answer to `answered`. Even if the
+    /// window closes and no answer comes, it counts as cancel.
+    fn confirm(
+        &mut self,
+        title: &str,
+        detail: &str,
+        yes: &'static str,
+        answered: fn(&mut Model, bool) -> Vec<Effect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let answer = window.prompt(PromptLevel::Warning, title, Some(detail), &buttons(yes), cx);
+        cx.spawn(async move |this, cx| {
+            let yes = confirmed(answer.await.ok());
+            let _ = this.update(cx, |ws, cx| {
+                let effects = answered(&mut ws.model, yes);
+                ws.apply(effects);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_new_task(&mut self, _: &NewTask, window: &mut Window, cx: &mut Context<Self>) {
@@ -407,23 +450,9 @@ impl Workspace {
             Close::Window => window.remove_window(),
             Close::Nothing => {}
             Close::Confirm(name) => {
-                let answer = window.prompt(
-                    PromptLevel::Warning,
-                    &format!("Close session {name}?"),
-                    Some("This ends the session's process and removes it from the list."),
-                    &close_buttons(),
-                    cx,
-                );
-                cx.spawn(async move |this, cx| {
-                    // Even if the window closes and no answer comes, it counts as cancel.
-                    let yes = close_confirmed(answer.await.ok());
-                    let _ = this.update(cx, |ws, cx| {
-                        let effects = ws.model.confirm_close(yes);
-                        ws.apply(effects);
-                        cx.notify();
-                    });
-                })
-                .detach();
+                let title = format!("Close session {name}?");
+                let detail = "This ends the session's process and removes it from the list.";
+                self.confirm(&title, detail, "Close", Model::confirm_close, window, cx);
             }
         }
     }
@@ -530,17 +559,17 @@ impl Render for Workspace {
     }
 }
 
-/// The buttons of the close confirmation dialog. On macOS (NSAlert), Return is bound to the first button. So that
-/// Return after ⌘W doesn't end the session, the first button is Cancel (Ruling D-R9).
+/// The buttons of a confirmation dialog (closing a session, opening a chat in a terminal): Cancel, then `yes`. On macOS (NSAlert),
+/// Return is bound to the first button. So that Return after ⌘W doesn't end the session, the first button is Cancel (Ruling D-R9).
 ///
 /// Making Cancel with `PromptButton::cancel` would make GPUI change that button's key to Esc, and Return would be bound
 /// to no button. So it is a normal button. In exchange, Esc does not close this dialog.
-fn close_buttons() -> [PromptButton; 2] {
-    [PromptButton::new("Cancel"), PromptButton::new("Close")]
+fn buttons(yes: &'static str) -> [PromptButton; 2] {
+    [PromptButton::new("Cancel"), PromptButton::new(yes)]
 }
 
-/// Is the dialog's answer (button slot) Close (the second button)? If the window closed and there is no answer, it counts as cancel.
-fn close_confirmed(answer: Option<usize>) -> bool {
+/// Is the dialog's answer (button slot) the `yes` button (the second)? If the window closed and there is no answer, it counts as cancel.
+fn confirmed(answer: Option<usize>) -> bool {
     answer == Some(1)
 }
 
@@ -810,13 +839,16 @@ mod tests {
     #[test]
     fn close_prompt_defaults_to_cancel() {
         // macOS binds Return to the first button. So that Return after ⌘W doesn't end the session, the first button is Cancel (Ruling D-R9).
-        let buttons = close_buttons();
-        let labels: Vec<_> = buttons.iter().map(|b| b.label().to_string()).collect();
-        assert_eq!(labels, ["Cancel", "Close"]);
-        // Making Cancel a Cancel button makes GPUI change that key to Esc, and Return is bound to no button.
-        assert!(matches!(buttons[0], PromptButton::Other(_)));
-        assert!(!close_confirmed(Some(0)));
-        assert!(close_confirmed(Some(1)));
-        assert!(!close_confirmed(None));
+        // Open in terminal's dialog is the same.
+        for yes in ["Close", "Open in terminal"] {
+            let buttons = buttons(yes);
+            let labels: Vec<_> = buttons.iter().map(|b| b.label().to_string()).collect();
+            assert_eq!(labels, ["Cancel", yes]);
+            // Making Cancel a Cancel button makes GPUI change that key to Esc, and Return is bound to no button.
+            assert!(matches!(buttons[0], PromptButton::Other(_)));
+        }
+        assert!(!confirmed(Some(0)));
+        assert!(confirmed(Some(1)));
+        assert!(!confirmed(None));
     }
 }

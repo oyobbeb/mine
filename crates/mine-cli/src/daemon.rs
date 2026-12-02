@@ -626,9 +626,103 @@ async fn handle(shared: &Shared, client: u64, msg: ToDaemon) -> bool {
             let control = Control::SetMode(mode);
             shared.lock().await.control(client, &id, control)
         }
-        ToDaemon::OpenInTerminal { .. } => {}
+        ToDaemon::OpenInTerminal { id } => open_in_terminal(shared, client, &id).await,
     }
     shared.lock().await.clients.contains_key(&client)
+}
+
+/// `OpenInTerminal`: continues chat session `id`'s conversation as a terminal session under the same name, so with the same id and
+/// tab (B§5.3, 5.7). The chat's holder is told to end and awaited (up to `KILL_WAIT`), then the terminal starts with `--resume`.
+/// Meanwhile the chat stays in the list, ended, so a viewer never sees the session leave; then it lists the terminal and replies.
+async fn open_in_terminal(shared: &Shared, client: u64, id: &str) {
+    // A statement of its own: in the `match` scrutinee, the guard would hold the lock through the arms.
+    let ended = shared.lock().await.end_chat(id);
+    let result = match ended {
+        Ok(ended) => {
+            let result = reopen(shared, id, ended).await;
+            if let Some(s) = shared.lock().await.sessions.get_mut(id) {
+                s.busy = false;
+            }
+            result
+        }
+        Err(e) => Err(e),
+    };
+    let mut d = shared.lock().await;
+    match result {
+        Ok(()) => {
+            d.publish();
+            d.reply_sessions(client);
+        }
+        Err(e) => {
+            let message = format!("{e:#}");
+            d.send(client, FromDaemon::Error { message });
+        }
+    }
+}
+
+/// The private create path of `OpenInTerminal` (ruling P-R6): once the chat's holder has ended, starts the same session as a
+/// terminal, with its account, model and resume id, through the same profile resolution as any terminal session. If it can't
+/// start, the chat stays as it was, ended (`end_closing` settled it). A session closed meanwhile isn't brought back. A holder
+/// that doesn't end in time stays in `closing`, so neither a retry nor an `Attach` starts a second process on the conversation.
+async fn reopen(shared: &Shared, id: &str, ended: Option<oneshot::Receiver<()>>) -> Result<()> {
+    if let Some(ended) = ended
+        && timeout(KILL_WAIT, ended).await.is_err()
+    {
+        bail!(
+            "The holder process didn't exit within {} seconds. It may still be running: {id}",
+            KILL_WAIT.as_secs()
+        );
+    }
+    let (start, meta) = {
+        let mut d = shared.lock().await;
+        let Some(s) = d.sessions.get(id) else {
+            return Ok(());
+        };
+        let meta = Meta {
+            view: View::Terminal,
+            created_ms: now_ms(),
+            effort: None,
+            mode: None,
+            ..s.meta.clone()
+        };
+        d.reread_if_broken();
+        session::profile(meta.kind, meta.account.as_deref(), &d.profiles)?;
+        (d.start(), meta)
+    };
+    let dir = start.state.session_dir(id);
+    let started = async {
+        meta.save(&dir)?;
+        start_holder(&start, &meta).await
+    }
+    .await;
+    let mut d = shared.lock().await;
+    let listed = d.sessions.contains_key(id);
+    match started {
+        Ok(Started::Linked(link)) if listed => {
+            d.sessions
+                .insert(id.to_string(), Sess::new(meta, None, None));
+            install(&mut d, shared, id, link, true);
+        }
+        Ok(Started::Ended) if listed => {
+            d.sessions
+                .insert(id.to_string(), Sess::new(meta, None, None));
+            d.refresh(id);
+        }
+        // Closed while starting: the terminal goes too.
+        Ok(started) => {
+            if let Started::Linked(link) = started {
+                kill_link(link);
+            }
+            close_meta(meta, &dir)?;
+        }
+        Err(e) => {
+            if let Some(s) = d.sessions.get(id) {
+                save_meta(&s.meta, &dir);
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// `New`: creates the session, starts a holder process and attaches. On failure it leaves nothing in the list.
@@ -1769,9 +1863,11 @@ impl Daemon {
     /// Prepares to start an ended session again. If it should be restarted, returns the values needed to start it.
     fn prepare_resume(&mut self, id: &str) -> Option<(Start, Meta)> {
         let dir = self.state.session_dir(id);
+        // A holder told to end (`OpenInTerminal`) that hasn't yet may still run the conversation.
+        let closing = self.closing.contains_key(id);
         let s = self.sessions.get_mut(id)?;
         // A session that couldn't be attached may have a live process, so don't start another one in the same conversation.
-        if s.hold.is_some() || s.unlinked || s.busy || s.meta.kind == Kind::Shell {
+        if closing || s.hold.is_some() || s.unlinked || s.busy || s.meta.kind == Kind::Shell {
             return None;
         }
         s.meta.resume_id = Some(s.resume_id.clone()?);
@@ -2002,6 +2098,43 @@ impl Daemon {
         }
     }
 
+    /// `OpenInTerminal`'s first step: sends `Kill` to chat session `id`'s holder process, and returns the receiver that closes once
+    /// that connection has ended (`None` if there is none). The session stays in the list, ended, and `busy`, so no `Attach` starts
+    /// the chat again meanwhile; its holder stays in `closing` until it ends, even past a timeout. A session that isn't a chat with
+    /// a conversation to resume, one that is busy, or one whose profile is gone is refused, and nothing changes.
+    fn end_chat(&mut self, id: &str) -> Result<Option<oneshot::Receiver<()>>> {
+        self.reread_if_broken();
+        let closing = self.closing.contains_key(id);
+        let Some(s) = self.sessions.get_mut(id) else {
+            bail!("No such session: {id}");
+        };
+        if s.meta.view != View::Chat || s.meta.resume_id.is_none() {
+            bail!(
+                "Can't open {} in a terminal before its conversation has started.",
+                s.meta.name
+            );
+        }
+        // Starting again, reattaching, opening in a terminal already, or a holder that hasn't ended yet: a second process could take
+        // the same conversation.
+        if s.busy || s.unlinked || closing {
+            bail!("{} is busy. Try again in a moment.", s.meta.name);
+        }
+        // Before the kill, so a profile that's gone leaves the chat running.
+        session::profile(s.meta.kind, s.meta.account.as_deref(), &self.profiles)?;
+        s.busy = true;
+        s.send_hold(HoldIn::Kill);
+        let hold = s.hold.take();
+        self.refresh(id);
+        self.publish();
+        let Some(hold) = hold else {
+            return Ok(None);
+        };
+        let (done, ended) = oneshot::channel();
+        self.closing
+            .insert(id.to_string(), Closing { hold, _done: done });
+        Ok(Some(ended))
+    }
+
     /// `Kill`: sends `Kill` to the holder process and saves `closed=true`. The directory and history are kept.
     ///
     /// If there was a holder process connection, keeps the session in `closing` until that connection ends, then returns the receiver that closes.
@@ -2031,10 +2164,17 @@ impl Daemon {
         Ok(Some(ended))
     }
 
-    /// Holder process connection `link` has ended. If it was a connection being closed by `Kill`, removes it from `closing` and wakes whoever is waiting.
+    /// Holder process connection `link` has ended. If it was a connection being closed (`Kill`, `OpenInTerminal`), removes it from
+    /// `closing` and wakes whoever is waiting. A chat still listed (`OpenInTerminal`'s) is settled now that its child is gone, as
+    /// `gone` would: what it wrote last is read, and an open turn or queued message is closed.
     fn end_closing(&mut self, id: &str, link: u64) {
         if self.closing.get(id).is_some_and(|c| c.hold.link == link) {
             self.closing.remove(id);
+            if self.sessions.contains_key(id) {
+                self.chat_ended(id);
+                self.refresh(id);
+                self.publish();
+            }
         }
     }
 

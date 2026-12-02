@@ -12,7 +12,7 @@ use gpui::{
 };
 use gpui_component::input::Input;
 use gpui_component::{h_flex, v_flex};
-use mine_core::launch::{self, Choice, enter_choice, tilde};
+use mine_core::launch::{self, CHAT_HINT, Choice, enter_choice, tilde};
 use mine_core::profiles::{ProfileInfo, ProfileKind};
 use mine_core::view::folder_name;
 
@@ -32,13 +32,13 @@ const CHIP: f32 = 20.;
 const PART_GAP: f32 = 12.;
 
 /// A menu row as drawn: what it picks, its key (blank past the ninth profile), its name, for a profile its chip (letter, color), its
-/// agent and, if it isn't logged in, the login note, and whether Enter picks it. Drawing and tests use the same values.
+/// kind and, if it isn't logged in, the login note, and whether Enter picks it. Drawing and tests use the same values.
 struct Row {
     choice: Choice,
     key: String,
     label: String,
     chip: Option<(String, u32)>,
-    agent: Option<&'static str>,
+    kind: Option<ProfileKind>,
     hint: Option<String>,
     enter: bool,
 }
@@ -56,10 +56,7 @@ fn row_texts(profiles: &[ProfileInfo]) -> Vec<Row> {
                 key: key.map(String::from).unwrap_or_default(),
                 label: choice.label(profiles).to_string(),
                 chip: info.map(|p| (p.chip.clone(), p.rgb())),
-                agent: info.map(|p| match p.kind {
-                    ProfileKind::Claude => "Claude",
-                    ProfileKind::Codex => "Codex",
-                }),
+                kind: info.map(|p| p.kind),
                 hint: info.and_then(launch::login_hint),
                 enter: enter.as_ref() == Some(&choice),
                 choice,
@@ -78,12 +75,17 @@ fn lit(row: &Row, typing: bool) -> bool {
 }
 
 /// The text at a row's right, as in the mockup: a profile's agent, with "↵" on the row Enter picks, or the login note of a profile
-/// that isn't logged in. In the typed form Enter creates the typed session, so no profile row carries "↵" then.
-fn meta(row: &Row, typing: bool) -> Option<String> {
+/// that isn't logged in. In the typed form Enter creates the typed session, so no profile row carries "↵" then. A Claude row says how
+/// it opens: as a chat, or in a terminal while `terminal` (the launcher's `t`) is on.
+fn meta(row: &Row, typing: bool, terminal: bool) -> Option<String> {
     if row.hint.is_some() {
         return row.hint.clone();
     }
-    let agent = row.agent?;
+    let agent = match row.kind? {
+        ProfileKind::Claude if terminal => "Claude · terminal",
+        ProfileKind::Claude => "Claude · chat",
+        ProfileKind::Codex => "Codex",
+    };
     Some(if row.enter && !typing {
         format!("{agent} · ↵")
     } else {
@@ -126,8 +128,13 @@ pub fn is_escape(k: &Keystroke) -> bool {
     k.key == "escape" && !k.modifiers.modified()
 }
 
+/// `t` without modifiers: the next Claude session opens in a terminal, or as a chat again.
+pub fn toggles_terminal(k: &Keystroke) -> bool {
+    k.key == "t" && !k.modifiers.modified()
+}
+
 /// The launcher that fills the center: a sheet centered in the pane. Order: the project name and `~` path, "New session", the menu
-/// rows, the typed form's input, the hints.
+/// rows, the typed form's input, [`CHAT_HINT`] beside the `t` toggle, the hints.
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let m = &ws.model;
     let t = theme::current(cx).clone();
@@ -173,9 +180,24 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
         if k > 0 && r.choice == Choice::Shell {
             rows = rows.child(div().h(px(1.)).mx(px(12.)).my(px(4.)).bg(t.edge.hsla()));
         }
-        let (lit, meta) = (lit(&r, m.typing), meta(&r, m.typing));
+        let (lit, meta) = (lit(&r, m.typing), meta(&r, m.typing, m.launch_terminal));
         rows = rows.child(row(k, r, lit, meta, &t, cx));
     }
+    // Why Claude opens as a chat, beside the `t` toggle that opens the next one in a terminal instead.
+    let chat = h_flex()
+        .px(px(8.))
+        .gap(px(PART_GAP))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.))
+                .line_height(px(15.))
+                .text_color(t.text_secondary.hsla())
+                .font_weight(t.secondary_weight)
+                .child(CHAT_HINT),
+        )
+        .child(terminal_toggle(m.launch_terminal, &t, cx));
     // The input is clear like the rows; it follows the parent's text size, 14 px like a row name.
     let typed = ws.typed_input().filter(|_| m.typing).map(|input| {
         glass::clear_capsule(&t)
@@ -218,8 +240,34 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
                 .child(label)
                 .child(rows)
                 .children(typed)
+                .child(chat)
                 .child(hints),
         )
+}
+
+/// The `t` toggle: an "Open in terminal" capsule, lit like the Enter row's key while on. Clicking toggles it too.
+fn terminal_toggle(on: bool, t: &Theme, cx: &mut Context<Workspace>) -> impl IntoElement + use<> {
+    let capsule = if on {
+        div().bg(t.accent.hsla()).text_color(t.on_accent.hsla())
+    } else {
+        glass::clear_capsule(t).text_color(t.text.hsla())
+    };
+    let capsule = capsule
+        .id("launch-terminal")
+        .flex_shrink_0()
+        .h(px(KEY))
+        .flex()
+        .items_center()
+        .px(glass::pad(10.))
+        .rounded_full()
+        .text_size(px(12.))
+        .line_height(px(15.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child("Open in terminal");
+    glass::hover_edge(capsule, t.highlight).on_click(cx.listener(|ws, _, _, cx| {
+        ws.model.launch_terminal ^= true;
+        cx.notify();
+    }))
 }
 
 /// One menu row: the key capsule, the chip (or its empty slot), the name, and at the right its [`meta`]. A profile that isn't
@@ -410,14 +458,15 @@ mod tests {
         // The value that picks a row is the profile id, regardless of its label.
         assert_eq!(rows[1].choice, Choice::Profile("claude-b".into()));
         // At the right, the mockup's meta: the agent, with "↵" on the Enter row; a profile that isn't logged in keeps its login note.
-        let metas =
-            |typing| -> Vec<Option<String>> { rows.iter().map(|row| meta(row, typing)).collect() };
+        let metas = |typing, terminal| -> Vec<Option<String>> {
+            rows.iter().map(|row| meta(row, typing, terminal)).collect()
+        };
         let some = |s: &str| Some(s.to_string());
         assert_eq!(
-            metas(false),
+            metas(false, false),
             [
-                some("Claude · ↵"),
-                some("Claude"),
+                some("Claude · chat · ↵"),
+                some("Claude · chat"),
                 some("Codex"),
                 some("Not logged in · mine profile login team"),
                 None,
@@ -425,7 +474,16 @@ mod tests {
             ]
         );
         // In the typed form Enter creates the typed session, so no profile row carries "↵".
-        assert_eq!(metas(true)[0], some("Claude"));
+        assert_eq!(metas(true, false)[0], some("Claude · chat"));
+        // `t` turns the Claude rows to terminals; Codex is one anyway.
+        assert_eq!(
+            metas(false, true)[..3],
+            [
+                some("Claude · terminal · ↵"),
+                some("Claude · terminal"),
+                some("Codex")
+            ]
+        );
         // The footer names the Enter row.
         assert_eq!(footer(&m.profiles, false), ["↵ personal", "⌘W close"]);
         assert_eq!(footer(&[], false), ["⌘W close"]);

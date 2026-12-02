@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use mine_core::launch::{self, Choice, enter_choice, tilde};
+use mine_core::launch::{self, CHAT_HINT, Choice, enter_choice, tilde};
 use mine_core::profiles::ProfileInfo;
 use mine_core::view::folder_name;
 
@@ -31,15 +31,20 @@ pub fn keys(profiles: &[ProfileInfo]) -> String {
         .join(" · ")
 }
 
-/// The body that follows the top two rows (the project header and a blank row): `New session`, a blank row, the menu rows, a blank row, the hint.
-/// The menu rows start at the fourth row from the top (0-based).
+/// The body that follows the top two rows (the project header and a blank row): `New session`, a blank row, the menu rows, the `t`
+/// row, a blank row, the hint. The menu rows start at the fourth row from the top (0-based).
 const OPTIONS_AT: u16 = 4;
 /// Default width of the name column. Chips line up in the same column after it.
 const LABEL_W: usize = 10;
 
-/// Menu height: everything from the project header to the hint.
+/// Menu height: everything from the project header to [`CHAT_HINT`]'s lines.
 fn height(profiles: &[ProfileInfo]) -> u16 {
-    OPTIONS_AT + launch::rows(profiles).len() as u16 + 2
+    OPTIONS_AT + launch::rows(profiles).len() as u16 + 3 + chat_hint().count() as u16
+}
+
+/// [`CHAT_HINT`] a sentence a line. It's wider than the menu, so each line is centered in the pane on its own.
+fn chat_hint() -> impl Iterator<Item = &'static str> {
+    CHAT_HINT.split_inclusive(". ").map(str::trim_end)
 }
 
 /// The row a key picks. Counted only when the bytes read at once are a single key: Enter, `1`–`9`, `s` or `n`. Sequences starting
@@ -64,7 +69,8 @@ fn label_w(profiles: &[ProfileInfo]) -> usize {
 }
 
 /// The menu body rows. Independent of the project. A profile row is its key, label and chip, and a dim login note if it isn't logged in.
-fn body(profiles: &[ProfileInfo]) -> Vec<Line<'static>> {
+/// The `t` row's label is reversed while `terminal` is on.
+fn body(profiles: &[ProfileInfo], terminal: bool) -> Vec<Line<'static>> {
     let key_style = Style::new().add_modifier(Modifier::BOLD);
     let label_w = label_w(profiles);
     let mut out = vec![Line::styled("New session", HEAD), Line::default()];
@@ -87,14 +93,28 @@ fn body(profiles: &[ProfileInfo]) -> Vec<Line<'static>> {
         }
         Line::from(spans)
     }));
+    let lit = Style::new().add_modifier(Modifier::REVERSED);
+    out.push(Line::from(vec![
+        Span::styled("t", key_style),
+        Span::raw("  "),
+        Span::styled(
+            "Open in terminal",
+            if terminal { lit } else { Style::new() },
+        ),
+    ]));
     out.push(Line::default());
     out.push(Line::styled("⌃a d detach", MUTED));
     out
 }
 
-/// Menu width: the longest row. Measured without the project header (the path can be long), so the menu doesn't shift with path length.
+/// Menu width: the longest row. Measured without the project header (the path can be long) and the hint, so the menu doesn't shift
+/// with path length.
 fn menu_width(profiles: &[ProfileInfo]) -> u16 {
-    body(profiles).iter().map(Line::width).max().unwrap_or(0) as u16
+    body(profiles, false)
+        .iter()
+        .map(Line::width)
+        .max()
+        .unwrap_or(0) as u16
 }
 
 /// Top left of the menu centered in terminal pane `term`. If the pane is small, it sticks to the pane's left and top.
@@ -113,10 +133,17 @@ pub fn hit(term: Rect, col: u16, row: u16, profiles: &[ProfileInfo]) -> Option<C
     (col >= x && col - x < menu_width(profiles)).then_some(choice)
 }
 
-/// Draws the menu centered in the terminal pane. Draws only text over the default background. Anything beyond the pane is clipped.
+/// Draws the menu centered in the terminal pane, then [`CHAT_HINT`] under it. Draws only text over the default background. Anything
+/// beyond the pane is clipped. `terminal` is the launcher's `t`.
 ///
 /// ponytail: If the project path is long, the right side is cut off. Shortening the front with `…` can wait until it's needed.
-pub fn draw(buf: &mut Buffer, term: Rect, project: &Path, profiles: &[ProfileInfo]) {
+pub fn draw(
+    buf: &mut Buffer,
+    term: Rect,
+    project: &Path,
+    profiles: &[ProfileInfo],
+    terminal: bool,
+) {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let head = Line::from(vec![
         Span::styled(
@@ -126,10 +153,20 @@ pub fn draw(buf: &mut Buffer, term: Rect, project: &Path, profiles: &[ProfileInf
         Span::styled(format!("  {}", tilde(project, home.as_deref())), MUTED),
     ]);
     let (x, top) = origin(term, profiles);
-    let lines = [head, Line::default()].into_iter().chain(body(profiles));
-    for (y, line) in (top..term.bottom()).zip(lines) {
+    let lines: Vec<_> = [head, Line::default()]
+        .into_iter()
+        .chain(body(profiles, terminal))
+        .collect();
+    for (y, line) in (top..term.bottom()).zip(&lines) {
         if x < term.right() {
-            buf.set_line(x, y, &line, term.right() - x);
+            buf.set_line(x, y, line, term.right() - x);
+        }
+    }
+    let below = top + lines.len() as u16;
+    for (y, text) in (below..term.bottom()).zip(chat_hint()) {
+        let x = term.x + term.width.saturating_sub(Span::raw(text).width() as u16) / 2;
+        if x < term.right() {
+            buf.set_line(x, y, &Line::styled(text, MUTED), term.right() - x);
         }
     }
 }
@@ -188,7 +225,7 @@ mod tests {
 
     fn drawn_with(term: Rect, project: &str, profiles: &[ProfileInfo]) -> Buffer {
         let mut buf = Buffer::empty(Rect::new(0, 0, 120, 40));
-        draw(&mut buf, term, Path::new(project), profiles);
+        draw(&mut buf, term, Path::new(project), profiles, false);
         buf
     }
 
@@ -227,20 +264,40 @@ mod tests {
                 "3  Codex       C",
                 "s  shell",
                 "n  Custom name and model",
+                "t  Open in terminal",
                 "⌃a d detach",
+                "Chat can't run agent teams or terminal commands like /login.",
+                "Press t to open in a terminal.",
             ]
         );
-        // The block of eleven rows (blank rows included) is vertically centered, and the block of menu width is horizontally centered.
+        // The block of fourteen rows (blank rows included) is vertically centered, and the block of menu width is horizontally
+        // centered. The hint is wider than the menu, so each of its lines is centered on its own.
         let top = rows[0].0;
         let bottom = rows.last().unwrap().0;
         let height = height(&builtin());
-        assert_eq!((bottom - top + 1, top), (11, (TERM.height - height) / 2));
+        assert_eq!((bottom - top + 1, top), (14, (TERM.height - height) / 2));
         let width = menu_width(&builtin());
         assert_eq!(width, 24);
         let left = TERM.x + (TERM.width - width) / 2;
-        for (_, x, _) in &rows {
+        let (menu, hint) = rows.split_at(rows.len() - 2);
+        for (_, x, _) in menu {
             assert_eq!(*x, left);
         }
+        for (_, x, text) in hint {
+            assert_eq!(*x, TERM.x + (TERM.width - text.chars().count() as u16) / 2);
+        }
+        // The `t` row's label is reversed while the toggle is on.
+        let t = |terminal| {
+            let mut buf = Buffer::empty(Rect::new(0, 0, 120, 40));
+            draw(&mut buf, TERM, Path::new("/p/kyoto"), &builtin(), terminal);
+            let (y, x, _) = self::rows(&buf)
+                .into_iter()
+                .find(|r| r.2.starts_with("t "))
+                .unwrap();
+            (buf[(x, y)].modifier, buf[(x + 3, y)].modifier)
+        };
+        assert_eq!(t(false), (Modifier::BOLD, Modifier::empty()));
+        assert_eq!(t(true), (Modifier::BOLD, Modifier::REVERSED));
         // Leave everything outside the terminal pane untouched.
         for y in 0..40 {
             for x in (0..TERM.x).chain(TERM.right()..120) {
@@ -256,8 +313,12 @@ mod tests {
             .map(|(_, _, t)| t)
             .collect();
         assert_eq!(
-            texts[2..],
-            ["s  shell", "n  Custom name and model", "⌃a d detach"]
+            texts[2..5],
+            [
+                "s  shell",
+                "n  Custom name and model",
+                "t  Open in terminal"
+            ]
         );
         assert_eq!(keys(&[]), "s shell");
     }

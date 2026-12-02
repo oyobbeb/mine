@@ -19,7 +19,7 @@ use mine_core::chat::Content;
 use mine_core::hooks::now_ms;
 use mine_core::launch;
 use mine_core::profiles::ProfileInfo;
-use mine_core::session::{ChatInfo, SessionInfo, SessionState};
+use mine_core::session::{ChatInfo, SessionInfo, SessionState, View};
 
 use super::{
     MODELS, MODES, add_paths, choice_label, completing, completions, effort_choices, pasted_image,
@@ -138,9 +138,14 @@ impl Workspace {
         if self.chat_input.as_ref().map(|i| &i.session) == id.as_ref() {
             return;
         }
-        // A closed session's box leaves nothing behind.
+        // A closed session's box leaves nothing behind, nor does one opened in a terminal.
         let old = self.chat_input.take();
-        if let Some(old) = old.filter(|old| self.model.session(&old.session).is_some()) {
+        let chat = |id: &str| {
+            self.model
+                .session(id)
+                .is_some_and(|s| s.meta.view == View::Chat)
+        };
+        if let Some(old) = old.filter(|old| chat(&old.session)) {
             let text = old.text(cx);
             let draft = Draft {
                 text,
@@ -394,6 +399,7 @@ fn controls(t: &Theme, ws: &Workspace, entity: &Entity<Workspace>, s: &SessionIn
         .child(model.render(t, entity, |ws, v| ws.model.set_model(v)))
         .child(effort)
         .child(mode.render(t, entity, |ws, v| ws.model.set_mode(v)))
+        .child(open_in_terminal(t, entity))
         .child(div().flex_1())
         .children(elapsed.map(|secs| {
             div()
@@ -486,6 +492,17 @@ impl Pick {
             })
             .into_any_element()
     }
+}
+
+/// "Open in terminal", a capsule like the pickers': continues the conversation in a terminal session, after asking (B§5.7). It's
+/// for what a chat can't do, such as agent teams and `/login`.
+fn open_in_terminal(t: &Theme, entity: &Entity<Workspace>) -> AnyElement {
+    let entity = entity.clone();
+    let button = picker_capsule(t)
+        .id("chat-open-in-terminal")
+        .child("Open in terminal")
+        .on_click(move |_, window, cx| entity.update(cx, |ws, cx| ws.open_in_terminal(window, cx)));
+    glass::hover_edge(button, t.highlight).into_any_element()
 }
 
 /// The round "+": a 28 px circle with the `attach` fill. It opens the file picker; a drop or a pasted image attaches too.

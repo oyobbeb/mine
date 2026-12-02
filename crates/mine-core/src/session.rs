@@ -55,6 +55,16 @@ pub enum View {
     Chat,
 }
 
+impl View {
+    /// What the launchers open: Claude as a chat unless `terminal` (their `t`). Codex and shell are always terminals (U§3.6).
+    pub fn of(kind: Kind, terminal: bool) -> View {
+        match kind {
+            Kind::Claude if !terminal => View::Chat,
+            _ => View::Terminal,
+        }
+    }
+}
+
 /// Spec the client sends when creating a new session.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct NewSession {

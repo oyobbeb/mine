@@ -240,6 +240,7 @@ impl App {
                 toggled: Vec::new(),
                 status: None,
                 launcher: false,
+                launch_terminal: false,
                 approvals: None,
                 profiles: Vec::new(),
             },
@@ -411,6 +412,21 @@ impl App {
             self.pending = None;
             return self.attach(id);
         }
+        // Opened in a terminal from the app: the same id now has a screen, not a conversation. Attach again for it, leaving a
+        // launcher open over it (and its `t`) as it was.
+        let flipped = self.m.attached.clone().filter(|id| {
+            self.m
+                .sessions
+                .iter()
+                .any(|s| s.meta.id == *id && (s.meta.view == View::Chat) != self.chat.is_some())
+        });
+        if let Some(id) = flipped {
+            let launcher = (self.m.launcher, self.m.launch_terminal);
+            self.m.attached = None;
+            self.attach(id);
+            (self.m.launcher, self.m.launch_terminal) = launcher;
+            return;
+        }
         let gone = self
             .m
             .attached
@@ -457,6 +473,7 @@ impl App {
         self.exit_copy();
         self.m.attached = Some(id);
         self.m.launcher = false;
+        self.m.launch_terminal = false;
         self.select.clear();
         self.held = false;
         self.dirty = true;
@@ -996,7 +1013,8 @@ impl App {
     /// Interprets the input of `n` in the launcher and sends `New`. When the new session appears in the list, it attaches (`on_sessions`).
     /// A profile that isn't logged in is refused like a row's key.
     fn submit_new(&mut self, text: &str) {
-        match view::parse_new(text, self.m.project(), &self.m.profiles) {
+        let terminal = self.m.launch_terminal;
+        match view::parse_new(text, self.m.project(), &self.m.profiles, terminal) {
             Ok(spec) => match launch::refusal(spec.account.as_deref(), &self.m.profiles) {
                 Some(refusal) => self.say(&refusal),
                 None => self.create(spec),
@@ -1011,13 +1029,18 @@ impl App {
     }
 
     /// Keys of the launcher. Esc closes a launcher opened over a session (with no attached session there's nowhere to return to, so it does nothing).
+    /// `t` toggles whether the next Claude session opens in a terminal; closing the launcher turns it off.
     /// Accepts only keys that choose a row; the rest are discarded without sending them to the session. `⌃a` commands are taken first by the input parser.
     fn launcher_keys(&mut self, bytes: &[u8]) {
         if bytes == b"\x1b" {
             if self.m.attached.is_some() {
                 self.m.launcher = false;
+                self.m.launch_terminal = false;
                 self.dirty = true;
             }
+        } else if bytes == b"t" {
+            self.m.launch_terminal ^= true;
+            self.dirty = true;
         } else if let Some(choice) = launcher::choice_of_key(bytes, &self.m.profiles) {
             self.launch(choice);
         } else if String::from_utf8_lossy(bytes).chars().any(input::is_hangul) {
@@ -1053,7 +1076,10 @@ impl App {
         }
         let project = self.m.project().to_path_buf();
         let name = launch::next_name(&self.m.sessions, &project);
-        if let Some(spec) = launch::new_session(&choice, &name, &project, &self.m.profiles) {
+        let terminal = self.m.launch_terminal;
+        if let Some(spec) =
+            launch::new_session(&choice, &name, &project, &self.m.profiles, terminal)
+        {
             self.create(spec);
         }
     }
@@ -2254,7 +2280,12 @@ mod tests {
                 kind,
                 account: account.map(str::to_string),
                 model: None,
-                view: View::Terminal,
+                // The launcher opens Claude as a chat.
+                view: if kind == Kind::Claude {
+                    View::Chat
+                } else {
+                    View::Terminal
+                },
             },
         }
     }
@@ -2460,6 +2491,72 @@ mod tests {
     }
 
     #[test]
+    fn launcher_t_toggles_terminal() {
+        use mine_core::session::View;
+        let (mut app, mut rx) = empty_app();
+        app.on_input(b"t");
+        assert!(app.m.launch_terminal);
+        app.on_input(b"t");
+        assert!(!app.m.launch_terminal);
+        app.on_input(b"t");
+        app.on_input(b"1");
+        let mut terminal = new_session(Kind::Claude, Some("claude-a"), "t1");
+        if let ToDaemon::New { spec } = &mut terminal {
+            spec.view = View::Terminal;
+        }
+        assert_eq!(sent(&mut rx), [terminal]);
+        // t1 shows up and is attached, which closes the launcher and resets the toggle: the next pick is a chat.
+        app.on_msg(FromDaemon::Sessions {
+            sessions: vec![shell("t1")],
+        });
+        assert!(!app.m.launcher && !app.m.launch_terminal);
+        sent(&mut rx);
+        app.on_input(b"\x01c");
+        app.on_input(b"1");
+        assert_eq!(
+            sent(&mut rx),
+            [new_session(Kind::Claude, Some("claude-a"), "t2")]
+        );
+        // Esc closes a launcher over a session, and resets it too.
+        app.on_input(b"t");
+        app.on_input(b"\x1b");
+        assert!(!app.m.launcher && !app.m.launch_terminal);
+    }
+
+    #[test]
+    fn a_chat_opened_in_a_terminal_attaches_again() {
+        use mine_core::session::View;
+        let (tx, mut rx) = unbounded_channel();
+        let mut app = App::new(tx, PathBuf::from("/p"), Size::new(120, 40));
+        let mut chat = shell("c1");
+        (chat.meta.kind, chat.meta.view) = (Kind::Claude, View::Chat);
+        // The first list: it attaches to the chat.
+        app.on_msg(FromDaemon::Sessions {
+            sessions: vec![chat.clone()],
+        });
+        assert!(app.chat.is_some());
+        // A launcher is open over it, with `t` on.
+        app.on_input(b"\x01c");
+        app.on_input(b"t");
+        sent(&mut rx);
+        // The app opened it in a terminal: the same id now wants a screen. The launcher stays as it was.
+        chat.meta.view = View::Terminal;
+        app.on_msg(FromDaemon::Sessions {
+            sessions: vec![chat],
+        });
+        assert!(app.chat.is_none() && app.m.attached.as_deref() == Some("p-c1"));
+        assert!(app.m.launcher && app.m.launch_terminal);
+        assert_eq!(
+            sent(&mut rx),
+            [ToDaemon::Attach {
+                id: "p-c1".into(),
+                cols: 86,
+                rows: 39
+            }]
+        );
+    }
+
+    #[test]
     fn esc_does_nothing_when_no_session_is_attached() {
         let (mut app, mut rx) = empty_app();
         app.on_input(b"\x1b");
@@ -2489,8 +2586,8 @@ mod tests {
     #[test]
     fn clicking_an_option_row_starts_it_and_the_rest_of_the_pane_does_nothing() {
         let (mut app, mut rx) = empty_app();
-        // The terminal pane is 86x39 at (34, 0). The menu is 24 wide and eleven rows tall, so it starts at (65, 14), and the choice rows begin four rows below.
-        let (left, top) = (34 + (86 - 24) / 2, (39 - 11) / 2);
+        // The terminal pane is 86x39 at (34, 0). The menu is 24 wide and fourteen rows tall, so it starts at (65, 12), and the choice rows begin four rows below.
+        let (left, top) = (34 + (86 - 24) / 2, (39 - 14) / 2);
         app.mouse(ev(MouseKind::Down, left + 3, top + 5));
         assert_eq!(
             sent(&mut rx),
@@ -2522,7 +2619,7 @@ mod tests {
         app.mouse(ev(MouseKind::WheelUp, 40, 5));
         assert!(sent(&mut rx).is_empty());
         // A new session started by a click closes the launcher when it attaches.
-        app.mouse(ev(MouseKind::Down, 70, 20));
+        app.mouse(ev(MouseKind::Down, 70, 18));
         assert!(matches!(sent(&mut rx)[..], [ToDaemon::New { .. }]));
     }
 

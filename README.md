@@ -30,6 +30,7 @@ mine treats a session as something that outlives everything around it. A small d
 - **Any number of logins, one list.** Profiles run Claude and Codex sessions on as many separately logged-in accounts as you like, side by side. They share your skills, commands, settings and MCP servers, and each shows as your login name or a label you choose.
 - **See what needs you.** Sessions from every project are grouped as *Needs approval → Working → Done → Idle*, driven by the stock CLI hooks.
 - **Answer approvals from the list.** Allow or deny a Claude permission request from the app's task list or the terminal UI's approvals panel, without opening the session.
+- **Chat or terminal.** New Claude sessions open as a chat that mine draws: Markdown answers, tool and subagent cards, approvals as buttons, and an input box that takes images. When you need the stock screen, Open in terminal continues the same conversation there.
 - **One key to start.** The launcher lists every profile and a shell, and starts any of them with a single key.
 - **The real CLIs.** Sessions run stock Claude Code and Codex. Keyboard modes (kitty keyboard, modifyOtherKeys) pass through, so Shift+Enter just works.
 - **Desktop app and terminal UI.** A GPUI desktop app for daily use and a terminal UI for SSH, both attached to the same daemon.
@@ -144,9 +145,10 @@ When no session is attached, the terminal pane shows the launcher. `⌃a c` open
 | Enter | Create a session on the default Claude profile and attach |
 | `s` | Create a shell session and attach |
 | `n` | Type `<profile\|shell> <name> [model]` yourself |
+| `t` | Open the next Claude session in a terminal instead of as a chat (press again to undo) |
 | Esc | Close a launcher opened over a session |
 
-The rows are your profiles in config order, then shell. A profile that isn't logged in shows `Not logged in · mine profile login <id>` and doesn't start. New sessions get the smallest unused name in the project: `t1`, `t2`, …. Clicking a menu row does the same. If a Korean input method is active when you press a command key, the status line asks you to switch to English.
+The rows are your profiles in config order, then shell. A Claude session opens as a chat (see [Chat sessions](#chat-sessions)) unless you press `t` first; the `Open in terminal` row shows reversed while it's on, and closing the launcher turns it off. A profile that isn't logged in shows `Not logged in · mine profile login <id>` and doesn't start. New sessions get the smallest unused name in the project: `t1`, `t2`, …. Clicking a menu row does the same. If a Korean input method is active when you press a command key, the status line asks you to switch to English.
 
 </details>
 
@@ -199,6 +201,27 @@ When a Claude session asks to run a tool and nobody is looking at its terminal, 
 - Codex sessions only show *Needs approval*; there is nothing to answer from mine.
 
 The buttons and the panel need a daemon that holds approvals. After upgrading, restart it as described under Upgrading.
+
+### Chat sessions
+
+<img src="docs/images/mine-chat.png" alt="A Claude chat session in the mine desktop app: the conversation with an open Write approval card, and the input box with the profile chip, the model, effort and mode pickers, and Open in terminal" width="880">
+
+New Claude sessions from the launcher open as a chat: mine runs `claude` in its stream-JSON mode and draws the conversation itself, instead of showing the stock screen in a terminal. The session uses the same profile, login and settings as a terminal session would. Codex and shell sessions, sessions made with `mine new`, and sessions from before chat stay terminals.
+
+- **The conversation:** your messages, Claude's answers as Markdown as they stream in, each tool call as a line that expands (Edit and Write as diffs), and subagents as a card. Approvals, questions and plans are cards with their buttons. A request waiting for you marks the session *Needs approval* and notifies you, as a terminal session's does; an approval also takes the task list's **Allow** and **Deny**.
+- **The input box (app):** Enter sends and Shift+Enter starts a new line. A message sent while Claude works waits for its turn. Paste an image (⌘V) or drop a file to attach it. Typing `/` lists the session's commands, and Tab takes the first. The pickers change the model, effort and permission mode, and the chip shows the session's profile.
+- **y, n and Esc (app):** click the conversation or a card first, then `y` allows and `n` denies the open approval or plan. While the input box has focus, `y` and `n` always type, so a Korean input method can't answer by accident. After you click a button on a card, typing goes back to the input box, so `y` or `n` can't answer the next card by accident. Esc stops Claude's turn from anywhere in the chat, like the stop button.
+- **Terminal UI:** a chat shows as text above a one-line input. Attachments and the pickers are app-only.
+
+  | Key | Action |
+  |---|---|
+  | Enter | Send the input |
+  | `y` / `n` | With the input empty, allow / deny the open approval or plan; otherwise they type |
+  | `1`–`9` | With the input empty, pick an answer to the open question; otherwise they type |
+  | Esc | Stop Claude's turn |
+
+- **Open in terminal (app):** the input box's **Open in terminal** asks first, then closes the chat and continues the same conversation with `--resume` in a terminal session. It keeps the name and tab. It works once the conversation has started, after your first message: before that there's nothing to continue.
+- **What still needs a terminal:** agent teams, and terminal-only commands such as `/login` and `/theme`, don't run in a chat. Press `t` in the launcher (the app's or the terminal UI's) before picking a Claude profile to start it in a terminal, or use Open in terminal on a running chat. The terminal UI can't move a running chat to a terminal; use the app.
 
 ## Configuration
 
@@ -329,7 +352,7 @@ flowchart LR
 
 - **Clients** (`mine-app`, `mine`) draw and take input. They talk to the daemon in JSON lines over a Unix socket, and any number can attach at once.
 - **The daemon** keeps the session list, each session's state, and a terminal screen per session ([alacritty_terminal](https://github.com/alacritty/alacritty)). The first `mine` starts it.
-- **Holders** (`mine hold`), one per session, own the PTY. They are why a session outlives the client and the daemon itself.
+- **Holders** (`mine hold`), one per session, own the PTY, or a chat's pipes. They are why a session outlives the client and the daemon itself.
 
 | Crate | Role |
 |---|---|
@@ -344,7 +367,8 @@ flowchart LR
 | 1 | Daemon, holders, terminal UI, status-grouped list, copy mode | ✅ Done |
 | D1 | Desktop app shell: task list, session tabs, launcher, terminal pane with input, IME, mouse and find, notifications, `.app` bundle | ✅ Done |
 | D1.5 | Profiles: any number of Claude and Codex logins with shared settings; Allow and Deny for held permission requests in the app and terminal UI | ✅ Done |
-| D2 | Chat view for Claude and Codex with approval buttons and subagent cards | Planned |
+| D2a | Chat view for Claude: Markdown, tool and subagent cards, approvals, questions and plans as buttons, an input box with pickers and attachments, a text conversation in the terminal UI, and Open in terminal | ✅ Done |
+| D2b | Chat view for Codex | Planned |
 | D3 | Changes panel: uncommitted tree and commit list | Planned |
 | 2 | Usage limits and one-key handoff of a task to another account, with context | Planned |
 | 3 | Restore sessions after a reboot | Planned |
@@ -354,7 +378,7 @@ flowchart LR
 | 7 | Headless browser pane | Planned |
 | 8 | Homebrew install | Planned |
 
-Design docs: [multiplexer design](docs/superpowers/specs/2026-11-20-mine-multiplexer-design.md) · [desktop app design](docs/superpowers/specs/2026-11-23-mine-desktop-design.md) · [profiles design](docs/superpowers/specs/2026-11-24-mine-profiles-design.md).
+Design docs: [multiplexer design](docs/superpowers/specs/2026-11-20-mine-multiplexer-design.md) · [desktop app design](docs/superpowers/specs/2026-11-23-mine-desktop-design.md) · [profiles design](docs/superpowers/specs/2026-11-24-mine-profiles-design.md) · [chat view design](docs/superpowers/specs/2026-11-29-mine-chat-d2-design.md).
 
 ## Development
 

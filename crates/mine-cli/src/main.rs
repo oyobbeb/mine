@@ -113,6 +113,7 @@ impl NewArgs {
             kind,
             account: self.profile,
             model: self.model,
+            // Only the launchers open Claude as a chat; `mine new` stays a terminal (U§3.6).
             view: View::Terminal,
         })
     }

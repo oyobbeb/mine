@@ -74,6 +74,8 @@ pub struct Model {
     pub status: Option<String>,
     /// Draws the launcher (`launcher`) in the terminal pane. True when no session is attached and while it's open via `⌃a c`.
     pub launcher: bool,
+    /// The launcher's `t`: the next Claude session it starts opens in a terminal, not as a chat. Reset when the launcher closes.
+    pub launch_terminal: bool,
     /// The approvals panel (`⌃a a`), drawn in the terminal pane over the session and the launcher while it is open.
     pub approvals: Option<Panel>,
     /// The profiles the daemon sent last (`FromDaemon::Profiles`), in launcher order. Empty until the first list arrives.
@@ -225,7 +227,13 @@ pub fn draw(f: &mut Frame, m: &Model, screen: Option<&Screen>) {
         let entries = approvals::entries(&m.sessions);
         approvals::draw(f.buffer_mut(), a.term, &entries, panel.selected(&entries));
     } else if m.launcher {
-        launcher::draw(f.buffer_mut(), a.term, m.project(), &m.profiles);
+        launcher::draw(
+            f.buffer_mut(),
+            a.term,
+            m.project(),
+            &m.profiles,
+            m.launch_terminal,
+        );
     } else if let Some(sc) = screen {
         draw_term(f.buffer_mut(), a.term, sc);
         if m.attached.is_some()
@@ -768,6 +776,7 @@ mod tests {
             toggled: Vec::new(),
             status: None,
             launcher: false,
+            launch_terminal: false,
             approvals: None,
             profiles: builtin(),
         }
