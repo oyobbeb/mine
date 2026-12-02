@@ -60,6 +60,8 @@ pub struct Workspace {
     /// The attached chat session's conversation rows, bottom-anchored like a chat log (Ruling M-R1). `Effect::List` resets or splices it as
     /// the model's rows change, so an event never rebuilds the whole list.
     pub(crate) chat_list: ListState,
+    /// The attached chat session's input box, made while drawing (it needs the window) and dropped with the session.
+    pub(crate) chat_input: Option<chat::input::ChatInput>,
     /// Whether the project picker is expanded.
     pub picker_open: bool,
     /// The launcher's `n` input box and its Enter subscription. Created and dropped to follow `model.typing`.
@@ -77,6 +79,8 @@ pub struct Workspace {
     _pump: Task<()>,
     /// The presence heartbeat ([`Model::presence_deadline`]).
     _beat: Task<()>,
+    /// Redraws each second while the attached chat's turn runs, for its "Working · 41s".
+    _tick: Task<()>,
 }
 
 impl Workspace {
@@ -114,6 +118,20 @@ impl Workspace {
                 cx.background_executor().timer(wait.max(BEAT_MIN)).await;
             }
         });
+        // ponytail: wakes every second for the life of the view, and redraws only while a chat turn runs.
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let redraw = |ws: &mut Workspace, cx: &mut Context<Workspace>| {
+                    if ws.chat_working() {
+                        cx.notify();
+                    }
+                };
+                if this.update(cx, redraw).is_err() {
+                    break;
+                }
+            }
+        });
         Workspace {
             model,
             tx,
@@ -121,6 +139,7 @@ impl Workspace {
             focus: cx.focus_handle(),
             term: Pane::new(cx),
             chat_list: ListState::new(0, ListAlignment::Bottom, px(CHAT_OVERDRAW)),
+            chat_input: None,
             picker_open: false,
             typed: None,
             pending_timer: None,
@@ -129,6 +148,7 @@ impl Workspace {
             _closed: closed,
             _pump: pump,
             _beat: beat,
+            _tick: tick,
         }
     }
 
@@ -239,8 +259,11 @@ impl Workspace {
             }
         } else {
             // A session is attached and the launcher closed (list or tab click, ⌘1–9, ⌘[ ⌘], Esc). Hand focus to the
-            // pane so keys go to the session.
-            window.focus(&self.term.focus);
+            // pane so keys go to the session, or to a chat's input box (a newly attached chat's box takes it once it's made).
+            let chat = self.chat_input.as_ref();
+            let chat = chat.filter(|i| self.model.attached.as_ref() == Some(&i.session));
+            let chat = chat.map(|i| i.state.focus_handle(cx));
+            window.focus(chat.as_ref().unwrap_or(&self.term.focus));
         }
         self.watch_pending(cx);
         cx.notify();
@@ -442,14 +465,18 @@ impl Workspace {
     /// - Session attached and the pane visible: hand focus to the pane when there is none or it is on this view itself.
     ///   Clicking a list group header or the project picker gives this view focus on mouse press, and keys must still
     ///   go to the session after that.
+    /// - A chat session: the same, to its input box. Focus on the pane itself stays there: a click on the conversation, not on
+    ///   a card button, puts it there, and only there do y and n answer (Ruling T8-R1).
     fn fix_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         let nothing = window.focused(cx).is_none();
+        let chat = self.chat_input.as_ref().map(|i| i.state.focus_handle(cx));
+        let target = chat.unwrap_or_else(|| self.term.focus.clone());
         if self.model.launcher_open() {
             if nothing || (self.typed.is_none() && !self.focus.is_focused(window)) {
                 window.focus(&self.focus);
             }
         } else if nothing || self.focus.is_focused(window) {
-            window.focus(&self.term.focus);
+            window.focus(&target);
         }
     }
 }
@@ -462,6 +489,7 @@ impl Render for Workspace {
         }
         self.close_stale_find(window);
         self.watch_activation(window, cx);
+        self.sync_chat_input(window, cx);
         self.fix_focus(window, cx);
         // Every state change that can change which terminal shows (attach, launcher, a session gone) redraws.
         self.presence_tick();

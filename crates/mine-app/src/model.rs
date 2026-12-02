@@ -1,11 +1,11 @@
 //! App state. Without GPUI, it takes daemon-link events (`LinkEvent`) and user actions, changes state, and returns the
 //! messages to send to the daemon (`Effect`).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use mine_core::chat::{Body, With};
+use mine_core::chat::{Body, Content, With};
 use mine_core::hooks::now_ms;
 use mine_core::launch::{self, Choice};
 use mine_core::link::LinkEvent;
@@ -47,6 +47,13 @@ pub struct Pending {
     pub name: String,
     /// When the `New` was sent.
     pub since: Instant,
+}
+
+/// A chat message being written: the input box's text and attachments.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Draft {
+    pub text: String,
+    pub attachments: Vec<Content>,
 }
 
 /// The size a chat session's `Attach` carries when the terminal pane was never drawn. It has no PTY, so any size does.
@@ -134,6 +141,8 @@ pub struct Model {
     pub screen: Option<Screen>,
     /// The attached chat session's conversation, from its `Transcript`. Dropped when the attached session changes, like `screen`.
     pub chat: Option<ChatState>,
+    /// Chat messages being written, per session, while another session is attached ([`Model::keep_draft`]).
+    pub drafts: HashMap<String, Draft>,
     /// The terminal pane's selection and mouse press. It is screen cells, so it is dropped when the cells under it
     /// change: the view scrolls, the pane is resized, a snapshot replaces the screen, or another session is attached.
     pub mouse: Mouse,
@@ -176,6 +185,7 @@ impl Model {
             grid: None,
             screen: None,
             chat: None,
+            drafts: HashMap::new(),
             mouse: Mouse::default(),
             attach_sent: false,
             listed: false,
@@ -354,6 +364,10 @@ impl Model {
     /// away, the daemon leaves no session and answers success. Drop that wait and report it. A list that did change may have
     /// come from other sessions while creating, so keep waiting ([`PENDING_TIMEOUT`] backs this up).
     fn on_sessions(&mut self, unchanged: bool) -> Vec<Effect> {
+        // A closed session's draft goes with it.
+        let sessions = &self.sessions;
+        self.drafts
+            .retain(|id, _| sessions.iter().any(|s| s.meta.id == *id));
         if let Some(p) = &self.pending {
             let found = self
                 .sessions
@@ -762,15 +776,18 @@ impl Model {
         attached.is_some_and(|s| s.meta.view == View::Chat)
     }
 
-    /// A key in the chat pane. With an empty input, `y` and `n` answer the oldest open request when it's an Approval or a Plan (a
-    /// Question has its buttons); `escape` stops the turn.
-    pub fn chat_key(&mut self, key: &str, input_empty: bool) -> Vec<Effect> {
+    /// A key in the chat pane; `on_pane` when the pane's own focus has it (a click on the conversation, not on a card button, put
+    /// it there). Only then do `y` and `n` answer the oldest open request when it's an Approval or a Plan (a Question has its
+    /// buttons).
+    /// Anywhere else (the input box, even empty, or an open menu) they type: under a non-Latin input source the first key of a word
+    /// arrives as a plain "y" or "n" (Ruling T8-R1). `escape` stops the turn from anywhere.
+    pub fn chat_key(&mut self, key: &str, on_pane: bool) -> Vec<Effect> {
         let Some(id) = self.attached.clone().filter(|_| self.chat_attached()) else {
             return Vec::new();
         };
         match key {
-            "escape" if self.connected => vec![Effect::Send(ToDaemon::Interrupt { id })],
-            "y" | "n" if input_empty => {
+            "escape" => self.stop(),
+            "y" | "n" if on_pane => {
                 let open = self.chat.as_ref().and_then(ChatState::open_request);
                 let open = open.filter(|i| !matches!(i.body, Body::Question { .. }));
                 match open.and_then(mine_core::chat::open_request) {
@@ -780,6 +797,69 @@ impl Model {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// The input box's message to the attached chat session: the text, then the attachments. Blank text with no attachment sends
+    /// nothing. Sent during a turn, the daemon queues it.
+    pub fn send_chat(&mut self, text: &str, attachments: Vec<Content>) -> Vec<Effect> {
+        let text = (!text.trim().is_empty()).then(|| Content::Text { text: text.into() });
+        if text.is_none() && attachments.is_empty() {
+            return Vec::new();
+        }
+        let content: Vec<Content> = text.into_iter().chain(attachments).collect();
+        let sent = self.to_chat(|id| ToDaemon::Send {
+            id,
+            content,
+            priority: None,
+        });
+        // Sent: the draft is done, and the message under the pane (a refused paste, an error) goes, as on any next action.
+        if let Some(id) = self.attached.clone().filter(|_| !sent.is_empty()) {
+            self.drafts.remove(&id);
+            self.message = None;
+        }
+        sent
+    }
+
+    /// Keeps session `id`'s draft while another session is attached. An empty one keeps nothing.
+    pub fn keep_draft(&mut self, id: &str, draft: Draft) {
+        if draft == Draft::default() {
+            self.drafts.remove(id);
+        } else {
+            self.drafts.insert(id.into(), draft);
+        }
+    }
+
+    /// Session `id`'s draft for its input box, once: empty if there is none.
+    pub fn take_draft(&mut self, id: &str) -> Draft {
+        self.drafts.remove(id).unwrap_or_default()
+    }
+
+    /// The pickers. The shown value changes when the daemon publishes it, not here.
+    pub fn set_model(&self, model: &str) -> Vec<Effect> {
+        let model = model.into();
+        self.to_chat(|id| ToDaemon::SetModel { id, model })
+    }
+
+    pub fn set_effort(&self, effort: &str) -> Vec<Effect> {
+        let effort = effort.into();
+        self.to_chat(|id| ToDaemon::SetEffort { id, effort })
+    }
+
+    pub fn set_mode(&self, mode: &str) -> Vec<Effect> {
+        let mode = mode.into();
+        self.to_chat(|id| ToDaemon::SetPermissionMode { id, mode })
+    }
+
+    /// The stop button and Esc: stops the turn.
+    pub fn stop(&self) -> Vec<Effect> {
+        self.to_chat(|id| ToDaemon::Interrupt { id })
+    }
+
+    /// A message to the attached chat session. None to a terminal session, or with no connection.
+    fn to_chat(&self, msg: impl FnOnce(String) -> ToDaemon) -> Vec<Effect> {
+        let id = self.attached.clone();
+        let id = id.filter(|_| self.connected && self.chat_attached());
+        id.map(|id| Effect::Send(msg(id))).into_iter().collect()
     }
 
     /// A button on request card `item_id` of the attached chat session: it answers that card's request, whichever is oldest. A
@@ -2045,10 +2125,11 @@ pub(crate) mod tests {
 
     #[test]
     fn chat_keys_answer_and_stop() {
+        // With focus on the pane itself (a click on the conversation, not on a card button), y and n answer.
         let mut m = chatting(vec![approval("a", 7, false)]);
         assert_eq!(m.chat_key("y", true), [answer_with(7, true, None)]);
         assert_eq!(m.chat_key("n", true), [answer_with(7, false, None)]);
-        // With text in the input, y and n are typing.
+        // Anywhere else (the input box, a menu), y and n are typing.
         assert!(m.chat_key("y", false).is_empty());
         assert_eq!(m.chat_key("escape", false), [interrupt()]);
         assert!(m.chat_key("x", true).is_empty());
@@ -2160,5 +2241,116 @@ pub(crate) mod tests {
         // Until its own Transcript comes, there is nothing for an Item to go into.
         assert!(m.on_link(item_msg("k-c2", note("b"))).is_empty());
         assert!(m.chat.is_none());
+    }
+
+    fn sent(content: Vec<Content>) -> Effect {
+        Effect::Send(ToDaemon::Send {
+            id: "k-c1".into(),
+            content,
+            priority: None,
+        })
+    }
+
+    #[test]
+    fn blank_input_sends_nothing() {
+        let mut m = chatting(vec![note("a")]);
+        assert!(m.send_chat("", Vec::new()).is_empty());
+        assert!(m.send_chat("  \n", Vec::new()).is_empty());
+        // An attachment alone is a message.
+        let path = Content::Path {
+            path: "/Users/me/shop-front/notes.txt".into(),
+        };
+        assert_eq!(
+            m.send_chat(" ", vec![path.clone()]),
+            [sent(vec![path.clone()])]
+        );
+        // Nothing goes out to a terminal session, or with no connection.
+        assert!(attached_t1().send_chat("hi", Vec::new()).is_empty());
+        m.on_link(LinkEvent::Disconnected("gone".into()));
+        assert!(m.send_chat("hi", vec![path]).is_empty());
+    }
+
+    #[test]
+    fn send_carries_text_then_attachments() {
+        let mut m = chatting(vec![note("a")]);
+        let image = mine_core::chat::image("image/png", b"\x89PNG");
+        let path = Content::Path {
+            path: "/Users/me/shop-front/src/total.rs".into(),
+        };
+        let text = Content::Text {
+            text: "look".into(),
+        };
+        assert_eq!(
+            m.send_chat("look", vec![image.clone(), path.clone()]),
+            [sent(vec![text, image, path])]
+        );
+    }
+
+    #[test]
+    fn pickers_send_set_messages() {
+        let m = chatting(vec![note("a")]);
+        let id = || "k-c1".to_string();
+        let model = ToDaemon::SetModel {
+            id: id(),
+            model: "opus".into(),
+        };
+        assert_eq!(m.set_model("opus"), [Effect::Send(model)]);
+        let effort = ToDaemon::SetEffort {
+            id: id(),
+            effort: "high".into(),
+        };
+        assert_eq!(m.set_effort("high"), [Effect::Send(effort)]);
+        let mode = ToDaemon::SetPermissionMode {
+            id: id(),
+            mode: "plan".into(),
+        };
+        assert_eq!(m.set_mode("plan"), [Effect::Send(mode)]);
+        assert_eq!(m.stop(), [interrupt()]);
+        // A terminal session has no pickers.
+        assert!(attached_t1().set_model("opus").is_empty());
+        assert!(attached_t1().stop().is_empty());
+    }
+
+    /// Ruling T8-R1: a key typed anywhere but on the pane's own focus never answers a request. Under a Korean input source the
+    /// first ㅛ or ㅜ arrives as a plain "y" or "n" before any composition starts (GPUI can't tell them apart), and it must type,
+    /// not approve a Write or a command. That holds in the input box, even empty (a click anywhere on the box focuses it, fix round
+    /// 1 I1), and in an open picker or context menu (M2). With the pane's own focus y and n answer; Esc stops from anywhere.
+    #[test]
+    fn y_and_n_answer_only_from_the_pane() {
+        let mut m = chatting(vec![approval("a", 7, false)]);
+        assert!(m.chat_key("y", false).is_empty());
+        assert!(m.chat_key("n", false).is_empty());
+        assert_eq!(m.chat_key("escape", false), [interrupt()]);
+        assert_eq!(m.chat_key("y", true), [answer_with(7, true, None)]);
+        assert_eq!(m.chat_key("n", true), [answer_with(7, false, None)]);
+    }
+
+    fn draft(text: &str) -> Draft {
+        Draft {
+            text: text.into(),
+            attachments: vec![Content::Path {
+                path: "/Users/me/shop-front/notes.txt".into(),
+            }],
+        }
+    }
+
+    /// Fix round 1 M6: a draft waits per session while another is attached, and goes once sent or once its session closes.
+    #[test]
+    fn drafts_wait_per_session() {
+        let mut m = chatting(vec![note("a")]);
+        m.keep_draft("k-c1", draft("half a thought"));
+        m.keep_draft("k-c2", draft("other"));
+        assert_eq!(m.take_draft("k-c1"), draft("half a thought"));
+        // Taken once; an empty box keeps nothing.
+        assert_eq!(m.take_draft("k-c1"), Draft::default());
+        m.keep_draft("k-c1", Draft::default());
+        assert!(!m.drafts.contains_key("k-c1"));
+        // Sent: the attached session's draft goes.
+        m.keep_draft("k-c1", draft("again"));
+        assert!(!m.send_chat("again", Vec::new()).is_empty());
+        assert!(!m.drafts.contains_key("k-c1"));
+        // Closed: c2 leaves the list, and its draft goes with it.
+        listed(&mut m, vec![chat_row("c1")]);
+        assert!(m.drafts.is_empty());
     }
 }

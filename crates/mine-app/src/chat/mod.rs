@@ -1,12 +1,113 @@
 //! A chat session's conversation as the app draws it (B§5.7): its transcript cut into list rows, which rows are expanded, what a
 //! Question card has picked so far, and the one-line and diff forms of tool calls. Pure state; [`view`] draws it.
 
+pub mod input;
 pub mod view;
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
-use mine_core::chat::{Ask, Body, Item, Status, Transcript, With, open_request};
+use mine_core::chat::{Ask, Body, Content, Item, Status, Transcript, With, open_request};
+use mine_core::session::ChatInfo;
 use serde_json::Value;
+
+/// The input box's pickers (U§3.3): Claude Code 2.1.332's models, efforts, and `--permission-mode` list without `dontAsk`.
+pub const MODELS: [&str; 4] = ["fable", "opus", "sonnet", "haiku"];
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+pub const MODES: [&str; 5] = ["manual", "acceptEdits", "plan", "auto", "bypassPermissions"];
+/// The effort picker's text while the environment sets the effort.
+pub const EFFORT_LOCKED: &str = "Set by CLAUDE_CODE_EFFORT_LEVEL";
+
+/// Enter sends the message, unless Shift is held (a new line) or an input method is composing (Enter commits the composition).
+pub fn should_send(key: &str, shift: bool, composing: bool) -> bool {
+    key == "enter" && !shift && !composing
+}
+
+/// The commands a `/` at the start of the input completes to: with no space typed yet, each of `commands` that starts with what
+/// follows the `/`, as `/command`, in list order.
+pub fn completions(input: &str, commands: &[String]) -> Vec<String> {
+    let Some(typed) = input.strip_prefix('/').filter(|_| completing(input)) else {
+        return Vec::new();
+    };
+    let matching = commands.iter().filter(|c| c.starts_with(typed));
+    matching.map(|c| format!("/{c}")).collect()
+}
+
+/// The text shows the `/` list: a `/` at the start and no space yet.
+pub fn completing(input: &str) -> bool {
+    input.starts_with('/') && !input.contains(char::is_whitespace)
+}
+
+/// The largest pasted image attached, in raw bytes (Claude's per-image limit), and what the user reads past it.
+pub const IMAGE_MAX: usize = 5 * 1024 * 1024;
+pub const IMAGE_TOO_BIG: &str = "Images over 5 MB can't be attached.";
+
+/// A pasted image as an attachment, or why it can't be one.
+pub fn pasted_image(media_type: &str, bytes: &[u8]) -> Result<Content, &'static str> {
+    if bytes.len() > IMAGE_MAX {
+        return Err(IMAGE_TOO_BIG);
+    }
+    Ok(mine_core::chat::image(media_type, bytes))
+}
+
+/// Attaches each of `paths` that isn't attached yet, as given (mine never opens it).
+pub fn add_paths(attachments: &mut Vec<Content>, paths: &[PathBuf]) {
+    for path in paths {
+        let content = Content::Path { path: path.clone() };
+        if !attachments.contains(&content) {
+            attachments.push(content);
+        }
+    }
+}
+
+/// The efforts the picker offers, or why it is locked.
+pub fn effort_choices(info: &ChatInfo) -> Result<&'static [&'static str], &'static str> {
+    if info.effort_locked {
+        Err(EFFORT_LOCKED)
+    } else {
+        Ok(&EFFORTS)
+    }
+}
+
+/// A picker's label for a model, effort or mode: the model's family for a full model name, `manual` for the CLI's `default` mode,
+/// and words for camel case ("acceptEdits" → "Accept edits").
+pub fn choice_label(value: &str) -> String {
+    let family = MODELS.into_iter().find(|m| value.contains(m));
+    let value = match family.unwrap_or(value) {
+        "default" => "manual",
+        v => v,
+    };
+    let mut label = String::new();
+    for (i, c) in value.chars().enumerate() {
+        if i == 0 {
+            label.extend(c.to_uppercase());
+        } else if c.is_uppercase() {
+            label.push(' ');
+            label.extend(c.to_lowercase());
+        } else {
+            label.push(c);
+        }
+    }
+    label
+}
+
+/// When the running turn started: its first item after the last TurnEnd that isn't a Note (as `mine_core::chat::mid_turn` counts).
+pub fn turn_start(items: &[Item]) -> Option<u64> {
+    let end = items
+        .iter()
+        .rposition(|i| matches!(i.body, Body::TurnEnd { .. }));
+    let after = &items[end.map_or(0, |e| e + 1)..];
+    let first = after.iter().find(|i| !matches!(i.body, Body::Note { .. }));
+    first.map(|i| i.ms)
+}
+
+/// "Working · 41s", or with minutes "Working · 2m 5s".
+pub fn working_label(secs: u64) -> String {
+    match secs {
+        0..60 => format!("Working · {secs}s"),
+        _ => format!("Working · {}m {}s", secs / 60, secs % 60),
+    }
+}
 
 /// How the conversation's list rows changed, for `gpui::ListState`'s `reset` and `splice`.
 #[derive(Clone, Debug, PartialEq)]
@@ -154,10 +255,14 @@ impl ChatState {
         self.rows[i].iter().map(|&at| &items[at]).collect()
     }
 
-    /// The items grouped under `id`, in transcript order.
+    /// The items grouped under `id`, in transcript order. The harness's own `SubagentHandback` call is left out of the card (the
+    /// Task 2 quirk); the transcript keeps it.
     pub fn children(&self, id: &str) -> Vec<&Item> {
         let items = self.transcript.items().iter();
-        items.filter(|i| i.parent.as_deref() == Some(id)).collect()
+        let handback =
+            |i: &Item| matches!(&i.body, Body::Tool { name, .. } if name == "SubagentHandback");
+        let children = items.filter(|i| i.parent.as_deref() == Some(id));
+        children.filter(|i| !handback(i)).collect()
     }
 
     /// The oldest open Approval, Question, or Plan.
@@ -663,6 +768,165 @@ pub(crate) mod tests {
         let (chat, change) = ChatState::new(items);
         assert_eq!(change, ListChange::Reset(3));
         assert_eq!(ids(chat.members(2)), ["b"]);
+    }
+
+    /// Review Focus 1: Enter while an input method composes (Korean) commits the composition and never sends; Shift+Enter is a new line.
+    #[test]
+    fn enter_while_composing_does_not_send() {
+        assert!(!should_send("enter", false, true));
+        assert!(!should_send("enter", true, false));
+        assert!(should_send("enter", false, false));
+        assert!(!should_send("tab", false, false));
+    }
+
+    #[test]
+    fn pasted_png_becomes_an_image_block() {
+        assert_eq!(
+            mine_core::chat::image("image/png", b"\x89PNG"),
+            mine_core::chat::Content::Image {
+                media_type: "image/png".into(),
+                data: "iVBORw==".into()
+            }
+        );
+    }
+
+    #[test]
+    fn slash_completes_from_commands() {
+        let commands: Vec<String> = ["review", "resume", "help"].map(Into::into).into();
+        assert_eq!(completions("/re", &commands), ["/review", "/resume"]);
+        assert_eq!(completions("/", &commands).len(), 3);
+        assert!(completions("/re x", &commands).is_empty());
+        assert!(completions("re", &commands).is_empty());
+        assert!(completions("/zz", &commands).is_empty());
+        // Only such text can show the list (fix round 1 M7: the box redraws the workspace for it alone).
+        assert!(completing("/") && completing("/re"));
+        assert!(!completing("/re x") && !completing("re") && !completing(""));
+    }
+
+    /// Fix round 1 M1: a path already attached isn't attached again, in one drop or across them.
+    #[test]
+    fn a_path_is_attached_once() {
+        let path = |p: &str| Content::Path { path: p.into() };
+        let mut attachments = vec![path("/Users/me/a.rs")];
+        let dropped: Vec<PathBuf> = ["/Users/me/a.rs", "/Users/me/b.rs", "/Users/me/b.rs"]
+            .map(PathBuf::from)
+            .into();
+        add_paths(&mut attachments, &dropped);
+        assert_eq!(
+            attachments,
+            [path("/Users/me/a.rs"), path("/Users/me/b.rs")]
+        );
+    }
+
+    /// Fix round 1 M1: a pasted image over 5 MB is refused with a short reason; up to 5 MB it attaches.
+    #[test]
+    fn images_over_5_mb_are_refused() {
+        let at_limit = vec![0u8; IMAGE_MAX];
+        assert!(matches!(
+            pasted_image("image/png", &at_limit),
+            Ok(Content::Image { .. })
+        ));
+        let over = vec![0u8; IMAGE_MAX + 1];
+        assert_eq!(pasted_image("image/png", &over), Err(IMAGE_TOO_BIG));
+        assert_eq!(IMAGE_MAX, 5 * 1024 * 1024);
+    }
+
+    fn info(effort_locked: bool) -> ChatInfo {
+        ChatInfo {
+            model: None,
+            mode: None,
+            commands: Vec::new(),
+            effort_locked,
+        }
+    }
+
+    #[test]
+    fn effort_locked_disables_the_effort_picker() {
+        assert_eq!(effort_choices(&info(true)), Err(EFFORT_LOCKED));
+        assert_eq!(effort_choices(&info(false)), Ok(&EFFORTS[..]));
+    }
+
+    #[test]
+    fn picker_labels_read_as_words() {
+        let labels = [
+            "claude-haiku-5-5",
+            "opus",
+            "xhigh",
+            "default",
+            "acceptEdits",
+            "bypassPermissions",
+        ]
+        .map(choice_label);
+        assert_eq!(
+            labels,
+            [
+                "Haiku",
+                "Opus",
+                "Xhigh",
+                "Manual",
+                "Accept edits",
+                "Bypass permissions"
+            ]
+        );
+    }
+
+    #[test]
+    fn working_counts_from_the_turn_start() {
+        let at = |id: &str, ms, body| Item {
+            ms,
+            ..item(id, body)
+        };
+        let end = || Body::TurnEnd {
+            error: None,
+            duration_ms: 0,
+            cost_usd: None,
+        };
+        let user = || Body::User {
+            text: "hi".into(),
+            images: 0,
+            queued: false,
+        };
+        let items = vec![
+            at("u1", 1_000, user()),
+            at("e1", 2_000, end()),
+            at(
+                "n",
+                3_000,
+                Body::Note {
+                    text: "compacted".into(),
+                },
+            ),
+            at("u2", 4_000, user()),
+            at("t", 5_000, Body::Note { text: "x".into() }),
+        ];
+        assert_eq!(turn_start(&items), Some(4_000));
+        assert_eq!(turn_start(&items[..2]), None);
+        assert_eq!(turn_start(&items[..1]), Some(1_000));
+        assert_eq!(working_label(41), "Working · 41s");
+        assert_eq!(working_label(125), "Working · 2m 5s");
+    }
+
+    /// The Task 2 quirk: the harness's own `SubagentHandback` call is a Tool child of the subagent. The card leaves it out; the
+    /// transcript keeps it.
+    #[test]
+    fn subagent_handback_stays_out_of_the_card() {
+        let handback = Item {
+            parent: Some("s".into()),
+            ..tool(
+                "h",
+                "SubagentHandback",
+                json!({}),
+                Status::Succeeded,
+                Some(1),
+            )
+        };
+        let read = Item {
+            parent: Some("s".into()),
+            ..tool("r", "Read", json!({}), Status::Succeeded, Some(1))
+        };
+        let (chat, _) = ChatState::new(vec![subagent("s"), read, handback]);
+        assert_eq!(ids(chat.children("s")), ["r"]);
+        assert!(chat.transcript.get("h").is_some());
     }
 
     /// Review minor 2: a child that came before its parent shows as a row until the parent comes, then moves into its card.

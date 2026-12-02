@@ -144,6 +144,13 @@ pub struct Theme {
     pub kbd: Tint,
     /// A key hint's pill on an `accent` button. It sits on a solid fill, so it stays translucent in the opaque palettes too.
     pub accent_kbd: Tint,
+    /// The chat input box is `panel_strong`. On it: the capsules (the profile chip, the pickers, attachment chips, the lit `/`
+    /// completion), the round attach button, and the stop button with its square. Where the box's stack is at the 0.92 alpha cap
+    /// (`balanced`) the translucent ones are clear and show by their text (Ruling G-R15).
+    pub input_capsule: Tint,
+    pub attach: Tint,
+    pub stop: Tint,
+    pub stop_glyph: Tint,
     /// The weight of `text_secondary` and `text_tertiary`: one step heavier in `clear`, where more wallpaper shows behind them.
     pub secondary_weight: FontWeight,
 }
@@ -189,6 +196,11 @@ impl Theme {
             command: tint(0x000000, 0.0),
             kbd: tint(0xffffff, 0.0),
             accent_kbd: tint(0x000000, 0.12),
+            // The input box's `panel_strong` takes the stack to the cap: its capsules and round buttons show by text and edge.
+            input_capsule: tint(0x000000, 0.0),
+            attach: tint(0xffffff, 0.0),
+            stop: tint(0xffffff, 0.0),
+            stop_glyph: Tint::solid(0xf5f6f8),
             secondary_weight: FontWeight::NORMAL,
         }
     }
@@ -231,6 +243,11 @@ impl Theme {
             command: tint(0xffffff, 0.0),
             kbd: tint(0x000000, 0.0),
             accent_kbd: tint(0x000000, 0.10),
+            input_capsule: tint(0x000000, 0.0),
+            attach: tint(0x000000, 0.0),
+            // The mockup's stop button in light: solid and inverted, a white square on near-black.
+            stop: Tint::solid(0x1d1d1f),
+            stop_glyph: Tint::solid(0xffffff),
             secondary_weight: FontWeight::NORMAL,
         }
     }
@@ -263,6 +280,13 @@ impl Theme {
             bubble_queued: tint(0xffffff, 0.07),
             command: tint(0x000000, 0.18),
             kbd: tint(0xffffff, 0.12),
+            input_capsule: tint(0x000000, 0.18),
+            // The pickers' fill, not the mockup's white 0.08 and 0.14 glass (capture fix round 2). On the box a white layer of alpha a
+            // moves a pixel by a·(1 − c − B), c being the box's color and B the wallpaper's ([`composite`]): over a light grey
+            // wallpaper that is about 0, and the circles vanish. A black fill always darkens.
+            attach: tint(0x000000, 0.18),
+            stop: tint(0x000000, 0.18),
+            stop_glyph: Tint::solid(0xffffff),
             secondary_weight: FontWeight::MEDIUM,
             ..Theme::dark_glass()
         }
@@ -290,6 +314,8 @@ impl Theme {
             subagent_card: tint(0xffffff, 0.20),
             command: tint(0xffffff, 0.11),
             kbd: tint(0x000000, 0.07),
+            input_capsule: tint(0x000000, 0.05),
+            attach: tint(0x000000, 0.05),
             secondary_weight: FontWeight::MEDIUM,
             ..Theme::light_glass()
         }
@@ -321,6 +347,9 @@ impl Theme {
             bubble_queued: solid(&[w, p, self.bubble_queued]),
             command: solid(&[w, p, self.row_pending, self.command]),
             kbd: solid(&[w, p, self.row_pending, self.kbd]),
+            input_capsule: solid(&[w, p, self.panel_strong, self.input_capsule]),
+            attach: solid(&[w, p, self.panel_strong, self.attach]),
+            stop: solid(&[w, p, self.panel_strong, self.stop]),
             ..self.clone()
         }
     }
@@ -604,6 +633,16 @@ mod tests {
                 "[window_tint, panel, row_pending, kbd]",
                 vec![w, th.panel, th.row_pending, th.kbd],
             ),
+            // The chat input box is `panel_strong` (above): its text, placeholder, "Working · 41s" and `/` completions. On it, the
+            // capsules (profile chip, pickers, attachments, the lit completion) and the attach button's "+".
+            (
+                "[window_tint, panel, panel_strong, input_capsule]",
+                vec![w, th.panel, th.panel_strong, th.input_capsule],
+            ),
+            (
+                "[window_tint, panel, panel_strong, attach]",
+                vec![w, th.panel, th.panel_strong, th.attach],
+            ),
         ];
         if let Some(fill) = th.sheet_row_fill() {
             stacks.push((
@@ -718,6 +757,17 @@ mod tests {
                 ratio >= 4.5,
                 "{name}: on_accent on [accent, accent_kbd] is {ratio:.2}:1"
             );
+            // The stop button's square on its round fill, on the input box: a symbol.
+            let (full, over_white) = (3.0, 2.0);
+            let stop = vec![th.window_tint, th.panel, th.panel_strong, th.stop];
+            holds(
+                "stop_glyph",
+                th.stop_glyph,
+                full,
+                over_white,
+                "[window_tint, panel, panel_strong, stop]",
+                &stop,
+            );
             // The find box over the terminal: the panel's solid form, under the input's text and the match count.
             let find = th.opaque().panel.rgb;
             for (token, tint) in [("text", th.text), ("text_secondary", th.text_secondary)] {
@@ -777,6 +827,13 @@ mod tests {
             }
             // A queued message dims by its fill (Ruling M-R2).
             assert!(th.bubble_queued.alpha < th.panel_strong.alpha, "{name}");
+            // The stop button is glass in dark, and solid (inverted) in light, like the accent.
+            let stop = [th.window_tint, th.panel, th.panel_strong, th.stop];
+            let sum = alpha_sum(&stop);
+            assert!(
+                th.stop.alpha == 1.0 || sum <= 0.92 + 1e-6,
+                "{name}: the stop button's stack sums to {sum:.3}"
+            );
             // The terminal pane is the exception: it covers the backdrop, so the dim ANSI colors keep their contrast over a white wallpaper.
             let sum = alpha_sum(&[th.window_tint, th.terminal]);
             assert!(sum >= 1.0, "{name}: the terminal stack sums to {sum:.3}");
@@ -810,6 +867,43 @@ mod tests {
         }
     }
 
+    /// The input box's round controls show against the box wherever their fill is what outlines them (capture fix round 2): the
+    /// fill moves the box's color by at least 6 levels over a white, a black and a light grey wallpaper (the second capture pass's,
+    /// `#c1c1c1`). A white glass fill fails this in dark clear: GPUI adds coverage, so over a bright wallpaper it takes away about as
+    /// much wallpaper as it adds white ([`composite`]). A fill that doesn't show (clear, or the box's own color) is outlined by the
+    /// edge ring instead (`glass::input_control`).
+    #[test]
+    fn input_controls_stand_off_the_box() {
+        for (name, th) in palettes() {
+            let input_box = [th.window_tint, th.panel, th.panel_strong];
+            let fills = [
+                ("input_capsule", th.input_capsule),
+                ("attach", th.attach),
+                ("stop", th.stop),
+            ];
+            for (control, fill) in fills {
+                if fill.alpha == 0. || fill == th.panel_strong {
+                    continue;
+                }
+                for backdrop in [0xffffff, 0x000000, 0xc1c1c1] {
+                    let on = composite(&[&input_box[..], &[fill]].concat(), backdrop);
+                    let off = composite(&input_box, backdrop);
+                    let moved = [16, 8, 0]
+                        .map(|shift| {
+                            ((on >> shift & 0xff) as i32 - (off >> shift & 0xff) as i32).abs()
+                        })
+                        .into_iter()
+                        .max()
+                        .unwrap();
+                    assert!(
+                        moved >= 6,
+                        "{name}: {control} moves the box only {moved} levels over {backdrop:06x}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn opaque_variants_are_solid() {
         for (name, th) in [
@@ -836,6 +930,10 @@ mod tests {
                 ("bubble_queued", o.bubble_queued),
                 ("command", o.command),
                 ("kbd", o.kbd),
+                ("input_capsule", o.input_capsule),
+                ("attach", o.attach),
+                ("stop", o.stop),
+                ("stop_glyph", o.stop_glyph),
                 ("text_secondary", o.text_secondary),
                 ("text_tertiary", o.text_tertiary),
             ] {

@@ -1,15 +1,15 @@
 //! Draws the attached chat session as a Liquid Glass conversation, to the user-approved mockup and its metrics
-//! (`chat-mockup-metrics.md`): a bottom-anchored `gpui::list` of rows in a centered 720 px column, above the room the input box
-//! takes. Paddings inside a 1 px edge use [`glass::pad`]; sizes are the mockup's rendered ones.
+//! (`chat-mockup-metrics.md`): a bottom-anchored `gpui::list` of rows in a centered 720 px column, above the input box
+//! ([`super::input`]). Paddings inside a 1 px edge use [`glass::pad`]; sizes are the mockup's rendered ones.
 
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, App, Bounds, ClickEvent, Context, Div, Element, ElementId, Entity, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
-    LayoutId, ParentElement, Pixels, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    list, px, relative, rems,
+    AnyElement, App, Bounds, ClickEvent, Context, Div, Element, ElementId, Entity, ExternalPaths,
+    FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement,
+    KeyDownEvent, LayoutId, MouseButton, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, list, px, relative, rems,
 };
 use gpui_component::Theme as UiTheme;
 use gpui_component::text::{TextView, TextViewStyle};
@@ -33,17 +33,16 @@ const LINE: f32 = 1.55;
 const MONO: f32 = 12.5;
 /// A tool card body's line height (1.7 × 12.5).
 const CODE_LINE: f32 = 21.25;
-/// The room under the list that Task 8's input box takes: its height, and its margin to the pane's sides and bottom.
-const INPUT_HEIGHT: f32 = 104.;
-const INPUT_MARGIN: f32 = 16.;
 /// The most lines an expanded tool card shows: a diff's first ones, an output's last.
 const CARD_LINES: usize = 100;
 /// How far a subagent's tool calls sit in from its card row: its status glyph (11.2 px in the 13 px UI font) and the 10 px gap, so
 /// they line up under its title.
 const NAME_INDENT: f32 = 21.;
 
-/// The chat pane's content: the conversation, and below it the input box's room, so the last row is never under it (Ruling
-/// M-R1). Esc, y and n reach `Model::chat_key` from the pane's focus, which is the terminal pane's: only one of them is drawn.
+/// The chat pane's content: the conversation, and below it the input box, so the last row is never under it (Ruling M-R1). Esc,
+/// y and n reach `Model::chat_key` from the input, or from the pane's own focus, which is the terminal pane's (only one of them is
+/// drawn) and which a click on the conversation takes. A card button gives focus to the input instead. A file dropped anywhere on
+/// the pane is attached.
 pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     let entity = cx.entity();
     let conversation = ws.model.chat.as_ref().map(|_| {
@@ -60,26 +59,24 @@ pub fn render(ws: &Workspace, cx: &mut Context<Workspace>) -> impl IntoElement {
     v_flex()
         .size_full()
         .track_focus(&ws.term.focus)
-        .on_key_down(cx.listener(|ws, ev: &KeyDownEvent, _, cx| ws.chat_key(ev, cx)))
+        .on_key_down(cx.listener(|ws, ev: &KeyDownEvent, window, cx| ws.chat_key(ev, window, cx)))
+        .on_drop(cx.listener(|ws, paths: &ExternalPaths, _, cx| ws.attach_paths(paths.paths(), cx)))
         .child(conversation.unwrap_or_else(|| div().flex_1().into_any_element()))
-        // ponytail: an empty room until Task 8's input box fills it.
-        .child(
-            div()
-                .flex_shrink_0()
-                .h(px(INPUT_HEIGHT))
-                .mx(glass::pad(INPUT_MARGIN))
-                .mb(glass::pad(INPUT_MARGIN)),
-        )
+        .child(super::input::render(ws, cx))
 }
 
 impl Workspace {
-    /// Esc, y and n in the chat pane, without modifiers. Until Task 8's input box, the input is always empty.
-    fn chat_key(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// Esc, y and n in the chat pane, without modifiers. y and n answer only from the pane's own focus; anywhere else (the input
+    /// box, a menu) they type (Ruling T8-R1). GPUI 0.2.2 gives a Korean input source's first ㅛ or ㅜ as `key` "y" / "n" with
+    /// `key_char` from the Latin layout under the input method, before any composition starts, so the keystroke alone can't tell
+    /// it from a Latin "y".
+    fn chat_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &ev.keystroke;
         if key.modifiers.modified() {
             return;
         }
-        let effects = self.model.chat_key(&key.key, true);
+        let on_pane = self.chat_pane_focused(window);
+        let effects = self.model.chat_key(&key.key, on_pane);
         if !effects.is_empty() {
             self.apply(effects);
             cx.stop_propagation();
@@ -109,7 +106,7 @@ impl Workspace {
 
 /// List row `ix`: one top-level item in the column, 14 px below the row above it.
 fn row(ws: &Entity<Workspace>, ix: usize, window: &mut Window, cx: &mut App) -> AnyElement {
-    let Some(row) = Row::read(ws, ix, cx) else {
+    let Some(row) = Row::read(ws, ix, window, cx) else {
         return div().into_any_element();
     };
     let body = row.body(ws, window, cx);
@@ -150,7 +147,7 @@ struct Row {
     /// A subagent card's members (Ruling T7-R3).
     members: Vec<Member>,
     expanded: bool,
-    /// y and n answer this card: its request is the oldest open one.
+    /// y and n answer this card: its request is the oldest open one, and the pane's own focus has the keys (Ruling T8-R1).
     keyed: bool,
     /// A Question card's picks so far, per question.
     picks: Vec<Vec<usize>>,
@@ -166,13 +163,14 @@ struct Member {
 }
 
 impl Row {
-    fn read(ws: &Entity<Workspace>, ix: usize, cx: &App) -> Option<Row> {
+    fn read(ws: &Entity<Workspace>, ix: usize, window: &Window, cx: &App) -> Option<Row> {
         let ws = ws.read(cx);
         let chat = ws.model.chat.as_ref().filter(|chat| ix < chat.rows())?;
         let item = chat.row(ix).clone();
-        let keyed = chat
-            .open_request()
-            .is_some_and(|open| open.id == item.id && !matches!(open.body, Body::Question { .. }));
+        let keyed = ws.chat_pane_focused(window)
+            && chat.open_request().is_some_and(|open| {
+                open.id == item.id && !matches!(open.body, Body::Question { .. })
+            });
         let member = |m: &Item| Member {
             item: m.clone(),
             children: chat.children(&m.id).into_iter().cloned().collect(),
@@ -643,6 +641,12 @@ impl Row {
             .gap(px(6.))
             .py(glass::pad(7.))
             .text_size(px(13.))
+            // On the press, before the pane's own mouse-down: the pane never takes focus, so the next y or n types instead of
+            // answering the next card, and the hints hide (T8-R1, the user's decision).
+            .on_mouse_down(MouseButton::Left, {
+                let ws = ws.clone();
+                move |_, window, cx| ws.update(cx, |ws, cx| ws.focus_chat_input(window, cx))
+            })
             .on_click(self.on_press(ws, button))
             .child(label)
             .children(hint);

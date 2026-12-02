@@ -18,9 +18,16 @@ actions!(
         Copy,
         Find,
         FindPrev,
-        CloseFind
+        CloseFind,
+        SendChat,
+        CompleteChat
     ]
 );
+
+/// The key context around the chat input box. Its keys bind as `ChatInput > Input`: as deep as gpui-component's own `Input`
+/// bindings and added after them, so they come first, and a handler that passes the key on lets the input's own run next.
+pub const CHAT_INPUT: &str = "ChatInput";
+const CHAT_KEYS: &str = "ChatInput > Input";
 
 /// ⌘1–⌘9: select a tab. The value is the 0-based tab slot.
 #[derive(Clone, Debug, PartialEq, Action)]
@@ -35,6 +42,7 @@ pub fn bindings() -> Vec<KeyBinding> {
     let ws = Some(CONTEXT);
     let term = Some(crate::terminal::CONTEXT);
     let find = Some(crate::terminal::FIND_CONTEXT);
+    let chat = Some(CHAT_KEYS);
     let mut keys = vec![
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-n", NewTask, ws),
@@ -56,6 +64,16 @@ pub fn bindings() -> Vec<KeyBinding> {
         // listener. NoAction in the deeper Terminal context masks them, so the session gets both keys.
         KeyBinding::new("tab", NoAction, term),
         KeyBinding::new("shift-tab", NoAction, term),
+        // The chat input box (multi-line): Enter sends, unless an input method is composing; Shift+Enter is the input's own new
+        // line. ⌘V takes an image from the clipboard, else the input pastes text; Tab completes a `/` command, else it indents.
+        KeyBinding::new("enter", SendChat, chat),
+        KeyBinding::new(
+            "shift-enter",
+            gpui_component::input::Enter { secondary: false },
+            chat,
+        ),
+        KeyBinding::new("cmd-v", Paste, chat),
+        KeyBinding::new("tab", CompleteChat, chat),
     ];
     keys.extend((1..=9).map(|n| KeyBinding::new(&format!("cmd-{n}"), SelectTab(n - 1), ws)));
     keys
@@ -139,8 +157,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{keys}"));
             assert!(b.action().partial_eq(&SelectTab(n - 1)), "{keys}");
         }
-        // 11 shortcuts, ⌘1–⌘9, the two Tab masks, and the find box's Shift+Enter and Esc.
-        assert_eq!(all.len(), 11 + 9 + 2 + 2);
+        // 11 shortcuts, ⌘1–⌘9, the two Tab masks, the find box's Shift+Enter and Esc, and the chat input's four keys.
+        assert_eq!(all.len(), 11 + 9 + 2 + 2 + 4);
     }
 
     // Stands in for gpui-component's Input `Escape` (private), bound the same way: `escape` in "Input".
@@ -174,6 +192,39 @@ mod tests {
         let pane = stack(&["Root", "Workspace", crate::terminal::CONTEXT]);
         assert!(hits("escape", &pane).is_empty());
         assert!(hits("shift-enter", &pane).is_empty());
+    }
+
+    // Stand in for gpui-component's Input `Enter`, `Paste` and `IndentInline`, bound the same way in "Input".
+    actions!(test_input, [InputEnter, InputPaste, InputIndent]);
+
+    /// In the chat input box, Enter sends ahead of the input's new line, ⌘V sees an image before the input pastes text, and Tab
+    /// completes a command before it indents; each handler can pass the key on to the input's own. Shift+Enter is a new line.
+    #[test]
+    fn chat_input_keys_come_before_the_input_s_own() {
+        let mut keymap = Keymap::default();
+        keymap.add_bindings([
+            KeyBinding::new("enter", InputEnter, Some("Input")),
+            KeyBinding::new("cmd-v", InputPaste, Some("Input")),
+            KeyBinding::new("tab", InputIndent, Some("Input")),
+        ]);
+        keymap.add_bindings(bindings());
+        let stack: Vec<KeyContext> = ["Root", "Workspace", CHAT_INPUT, "Input"]
+            .iter()
+            .map(|n| KeyContext::parse(n).unwrap())
+            .collect();
+        let hits = |key: &str| {
+            let (hits, _) = keymap.bindings_for_input(&[Keystroke::parse(key).unwrap()], &stack);
+            hits.iter()
+                .map(|b| b.action().name().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(hits("enter"), ["mine::SendChat", "test_input::InputEnter"]);
+        assert_eq!(hits("cmd-v"), ["mine::Paste", "test_input::InputPaste"]);
+        assert_eq!(
+            hits("tab"),
+            ["mine::CompleteChat", "test_input::InputIndent"]
+        );
+        assert_eq!(hits("shift-enter"), ["input::Enter"]);
     }
 
     #[test]

@@ -30,6 +30,7 @@ const ROW_RADIUS: f32 = 16.;
 const CARD_RADIUS: f32 = 18.;
 const BUBBLE_RADIUS: f32 = 18.;
 const BUBBLE_TAIL: f32 = 6.;
+const INPUT_RADIUS: f32 = 22.;
 /// What `rounded_full` uses. GPUI clamps a radius to half the shorter side, so it becomes height ÷ 2.
 const FULL_RADIUS: f32 = 9999.;
 
@@ -39,6 +40,8 @@ const FULL_RADIUS: f32 = 9999.;
 const PANEL_BLUR: f32 = 2.3;
 const SHEET_BLUR: f32 = 10.;
 const CAPSULE_BLUR: f32 = 2.;
+/// The chat input box's: gone 15 px out, inside its 16 px margin to the pane's edge (the mockup's is `0 8 24`).
+const INPUT_BLUR: f32 = 5.;
 
 /// The task list and the terminal pane: radius 20, `panel` fill, edge and highlight, and a shadow.
 pub fn panel(theme: &Theme) -> Div {
@@ -139,6 +142,44 @@ pub fn bubble(theme: &Theme, queued: bool) -> Div {
         .border_t_1()
         .border_color(theme.highlight.hsla());
     surface.child(shape(line, 1.))
+}
+
+/// The chat input box: radius 22, the bubble's brighter `panel_strong` glass, the edge, the highlight line, and a shadow.
+pub fn input_box(theme: &Theme) -> Div {
+    floating(
+        theme,
+        theme.panel_strong,
+        INPUT_RADIUS,
+        INPUT_BLUR,
+        theme.shadow,
+    )
+}
+
+/// The input box's round stop button: an [`input_control`] of `stop`, lit from above where it is glass (dark); light's is solid
+/// and inverted, unlit, as in the mockup.
+pub fn stop_button(theme: &Theme) -> Div {
+    let button = input_control(theme, theme.stop);
+    if theme.dark {
+        button.child(highlight(theme, FULL_RADIUS))
+    } else {
+        button
+    }
+}
+
+/// A control on the chat input box (stop, attach, the pickers, the chips): its `fill` in a full round, inside the `edge` ring
+/// wherever the fill alone doesn't show the shape (capture pass D3, D4, O3), as the bubble's ring does:
+/// - in dark, where a glass fill this faint adds about as much light as it hides of a bright wallpaper;
+/// - in any palette where the fill is clear (`balanced`: the box's stack is at the cap) or, made solid, the box's own colour.
+///
+/// Elsewhere (light clear's fills, light's solid stop) the edge is clear. Either way a hover can light it.
+pub fn input_control(theme: &Theme, fill: Tint) -> Div {
+    let shows = fill.alpha > 0. && fill != theme.panel_strong;
+    let control = plain(FULL_RADIUS).bg(fill.hsla());
+    if theme.dark || !shows {
+        control.border_color(theme.edge.hsla())
+    } else {
+        control
+    }
 }
 
 /// A capsule in a group of them (a tab, the round "+"): the active one is a strong [`capsule`]; the others are clear, with a clear
@@ -368,6 +409,37 @@ mod tests {
         assert_eq!(radius(pending_card(&dark)), px(18.));
         assert_eq!(fill(bubble(&dark, false)), token(dark.panel_strong));
         assert_eq!(fill(bubble(&dark, true)), token(dark.bubble_queued));
+        // The chat input box and its stop button.
+        assert_eq!(fill(input_box(&dark)), token(dark.panel_strong));
+        assert_eq!(border(input_box(&dark)), Some(dark.edge.hsla()));
+        assert_eq!(radius(input_box(&dark)), px(22.));
+        assert_eq!(fill(stop_button(&light)), token(light.stop));
+        assert_eq!(border(stop_button(&light)), Some(Hsla::transparent_black()));
+        // Capture pass D3, D4, O3: in dark, the box's controls (stop, attach, pickers, chips) wear the edge ring, so they read on
+        // any wallpaper and in balanced, where their fill is clear.
+        let clear = Theme::dark_clear();
+        for th in [&dark, &clear, &dark.opaque()] {
+            assert_eq!(border(stop_button(th)), Some(th.edge.hsla()));
+            let control = input_control(th, th.input_capsule);
+            assert_eq!(border(control), Some(th.edge.hsla()));
+        }
+        assert_eq!(fill(input_control(&dark, dark.attach)), token(dark.attach));
+        // Capture fix round 2: in light, a control wears the ring wherever its fill doesn't show: clear in balanced (at the cap),
+        // flattened to the box's own colour in solid. Light clear's fills show, so their edge stays clear, as does the solid stop.
+        let light_clear = Theme::light_clear();
+        let (balanced, solid) = (&light, &light.opaque());
+        for th in [balanced, solid] {
+            for token in [th.input_capsule, th.attach] {
+                assert_eq!(border(input_control(th, token)), Some(th.edge.hsla()));
+            }
+        }
+        for th in [&light_clear, balanced, solid] {
+            assert_eq!(border(stop_button(th)), Some(Hsla::transparent_black()));
+        }
+        for token in [light_clear.input_capsule, light_clear.attach] {
+            let control = input_control(&light_clear, token);
+            assert_eq!(border(control), Some(Hsla::transparent_black()));
+        }
         let mut tail = bubble(&light, false);
         let corners = &tail.style().corner_radii;
         assert_eq!(
